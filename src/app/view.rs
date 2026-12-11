@@ -26,6 +26,14 @@ fn meter(ui: &mut Ui, peak: f32) {
 fn val(x: Time) -> f32 {
     *x.numer() as f32 / *x.denom() as f32
 }
+fn pitch_label(pitch: f32) -> String {
+    let names = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let note = pitch.round() as usize;
+    let octave = (note / 12) as i32 - 1;
+    format!("{}{}  /  MIDI {pitch}", names[note % 12], octave)
+}
 impl Studio {
     pub(super) fn mixer(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -90,127 +98,165 @@ impl Studio {
     }
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
         let cycles = self.score.cycles as usize;
-        ui.horizontal(|ui| {
-            ui.strong("ARRANGEMENT");
-            ui.weak(format!(
-                "{cycles} cycles   /   {:.1} s",
-                cycles as f64 * 240. / self.score.bpm
-            ));
-            ui.separator();
-            ui.add(
-                egui::Slider::new(&mut self.zoom, 0.25..=4.)
-                    .text("Zoom")
-                    .logarithmic(true)
-                    .show_value(false),
-            );
-        });
+        let rewind = ui
+            .horizontal(|ui| {
+                ui.strong("ARRANGEMENT");
+                ui.weak(format!(
+                    "{cycles} cycles   /   {:.1} s",
+                    cycles as f64 * 240. / self.score.bpm
+                ));
+                ui.separator();
+                ui.add(
+                    egui::Slider::new(&mut self.zoom, 0.25..=4.)
+                        .text("Zoom")
+                        .logarithmic(true)
+                        .show_value(false),
+                );
+                ui.separator();
+                let rewind = ui.button("Return to start").clicked();
+                ui.weak("Click ruler to play from a cycle");
+                rewind
+            })
+            .inner;
         ui.separator();
         let width = ((ui.available_width() - 128.) / cycles as f32).max(72.) * self.zoom;
         let lane = 32.;
         let h = 24. + lane * self.score.tracks.len() as f32;
-        egui::ScrollArea::both()
+        let mut area = egui::ScrollArea::both()
             .id_salt("arr")
-            .auto_shrink([false; 2])
-            .show_viewport(ui, |ui, visible| {
-                let (r, _) = ui.allocate_exact_size(
-                    vec2(112. + width * cycles as f32, h),
-                    egui::Sense::hover(),
+            .auto_shrink([false; 2]);
+        if rewind {
+            area = area.horizontal_scroll_offset(0.);
+            if self.running || self.preparing || self.queued.is_some() {
+                self.audition(ui.ctx(), 0);
+            }
+        }
+        let mut seek = None;
+        area.show_viewport(ui, |ui, visible| {
+            let (r, canvas) =
+                ui.allocate_exact_size(vec2(112. + width * cycles as f32, h), egui::Sense::hover());
+            let x = r.left() + 112.;
+            let y = r.top();
+            let ruler = ui
+                .interact(
+                    Rect::from_min_size(pos2(x, y), vec2(width * cycles as f32, 24.)),
+                    canvas.id.with("ruler"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if ruler.clicked()
+                && let Some(p) = ruler.interact_pointer_pos()
+            {
+                seek = Some((((p.x - x) / width) as usize).min(cycles - 1));
+            }
+            let hover = canvas
+                .hover_pos()
+                .filter(|p| p.x >= r.left() + visible.left() + 110.);
+            let mut pitches = Vec::new();
+            let paint = ui.painter();
+            let left = ((visible.left() - 112.) / width).floor().max(0.) as usize;
+            let right = ((visible.right() / width).ceil() as usize).min(cycles);
+            let text = |x, y, label: &str, c| {
+                paint.text(
+                    pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::monospace(12.),
+                    c,
                 );
-                let x = r.left() + 112.;
-                let y = r.top();
-                let paint = ui.painter();
-                let left = ((visible.left() - 112.) / width).floor().max(0.) as usize;
-                let right = ((visible.right() / width).ceil() as usize).min(cycles);
-                let text = |x, y, label: &str, c| {
-                    paint.text(
-                        pos2(x, y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        FontId::monospace(12.),
-                        c,
+            };
+            for i in left..right {
+                let xx = x + i as f32 * width;
+                text(xx + 4., y + 10., &(i + 1).to_string(), Color32::LIGHT_GRAY);
+                for j in 0..4 {
+                    let line = xx + width * j as f32 / 4.;
+                    paint.vline(
+                        line,
+                        y + 20. ..=y + h,
+                        Stroke::new(
+                            1.,
+                            if j == 0 {
+                                rgb(66, 74, 85)
+                            } else {
+                                rgb(40, 47, 56)
+                            },
+                        ),
                     );
-                };
-                for i in left..right {
-                    let xx = x + i as f32 * width;
-                    text(xx + 4., y + 10., &(i + 1).to_string(), Color32::LIGHT_GRAY);
-                    for j in 0..4 {
-                        let line = xx + width * j as f32 / 4.;
-                        paint.vline(
-                            line,
-                            y + 20. ..=y + h,
-                            Stroke::new(
-                                1.,
-                                if j == 0 {
-                                    rgb(66, 74, 85)
-                                } else {
-                                    rgb(40, 47, 56)
-                                },
-                            ),
-                        );
-                    }
                 }
-                for (i, tr) in self.score.tracks.iter().enumerate() {
-                    let top = y + 24. + i as f32 * lane;
-                    if top + lane < paint.clip_rect().top() || top > paint.clip_rect().bottom() {
+            }
+            for (i, tr) in self.score.tracks.iter().enumerate() {
+                let top = y + 24. + i as f32 * lane;
+                if top + lane < paint.clip_rect().top() || top > paint.clip_rect().bottom() {
+                    continue;
+                }
+                let tint = color(&tr.name);
+                let mut last = None;
+                for (j, &a) in tr.sections.iter().enumerate() {
+                    let b = tr.sections.get(j + 1).copied().unwrap_or(cycles as i64);
+                    let band = Rect::from_min_max(
+                        pos2(x + a as f32 * width + 1., top),
+                        pos2(x + b as f32 * width - 1., top + lane - 2.),
+                    );
+                    paint.rect_filled(
+                        band,
+                        1.,
+                        tint.gamma_multiply(if j % 2 == 0 { 0.065 } else { 0.13 }),
+                    );
+                    paint.hline(
+                        band.x_range(),
+                        top,
+                        Stroke::new(2., tint.gamma_multiply(0.55)),
+                    );
+                }
+                let stop = tr.events.partition_point(|e| val(e.start) < right as f32);
+                for e in &tr.events[..stop] {
+                    if val(e.end) < left as f32 {
                         continue;
                     }
-                    let tint = color(&tr.name);
-                    let mut last = None;
-                    for (j, &a) in tr.sections.iter().enumerate() {
-                        let b = tr.sections.get(j + 1).copied().unwrap_or(cycles as i64);
-                        let band = Rect::from_min_max(
-                            pos2(x + a as f32 * width + 1., top),
-                            pos2(x + b as f32 * width - 1., top + lane - 2.),
-                        );
-                        paint.rect_filled(
-                            band,
-                            1.,
-                            tint.gamma_multiply(if j % 2 == 0 { 0.065 } else { 0.13 }),
-                        );
-                        paint.hline(
-                            band.x_range(),
-                            top,
-                            Stroke::new(2., tint.gamma_multiply(0.55)),
-                        );
+                    let a = (x + width * val(e.start)).floor();
+                    let b = x + width * val(e.end);
+                    let row = e.pitch.map_or(1, |p| (p as usize / 5) % 3);
+                    let key = (a as i32, row);
+                    if b - a < 1. && last == Some(key) {
+                        continue;
                     }
-                    let stop = tr.events.partition_point(|e| val(e.start) < right as f32);
-                    for e in &tr.events[..stop] {
-                        if val(e.end) < left as f32 {
-                            continue;
-                        }
-                        let a = (x + width * val(e.start)).floor();
-                        let b = x + width * val(e.end);
-                        let row = e.pitch.map_or(1, |p| (p as usize / 5) % 3);
-                        let key = (a as i32, row);
-                        if b - a < 1. && last == Some(key) {
-                            continue;
-                        }
-                        last = Some(key);
-                        let bar = Rect::from_min_size(
-                            pos2(a + 1., top + 5. + (2 - row) as f32 * 6.),
-                            vec2((b - a - 3.).max(1.), 6.),
-                        );
-                        paint.rect_filled(bar, 2., tint);
+                    last = Some(key);
+                    let bar = Rect::from_min_size(
+                        pos2(a + 1., top + 5. + (2 - row) as f32 * 6.),
+                        vec2((b - a - 3.).max(1.), 6.),
+                    );
+                    paint.rect_filled(bar, 2., tint);
+                    if let Some(pitch) = e.pitch
+                        && hover.is_some_and(|p| bar.expand(1.).contains(p))
+                    {
+                        pitches.push(pitch_label(pitch));
                     }
-                    let label_x = r.left() + visible.left();
-                    let label = Rect::from_min_size(pos2(label_x, top), vec2(110., lane - 1.));
-                    paint.rect_filled(label, 0., BG);
-                    paint
-                        .with_clip_rect(label.intersect(paint.clip_rect()))
-                        .text(
-                            pos2(label_x + 6., top + 15.),
-                            Align2::LEFT_CENTER,
-                            &tr.name,
-                            FontId::proportional(14.),
-                            tint,
-                        );
                 }
-                let cursor = x + width * self.playhead();
-                if cursor >= r.left() + visible.left() + 110. {
-                    paint.vline(cursor, y + 17. ..=y + h, Stroke::new(2., GOLD));
-                    paint.circle_filled(pos2(cursor, y + 17.), 3., GOLD);
-                }
-            });
+                let label_x = r.left() + visible.left();
+                let label = Rect::from_min_size(pos2(label_x, top), vec2(110., lane - 1.));
+                paint.rect_filled(label, 0., BG);
+                paint
+                    .with_clip_rect(label.intersect(paint.clip_rect()))
+                    .text(
+                        pos2(label_x + 6., top + 15.),
+                        Align2::LEFT_CENTER,
+                        &tr.name,
+                        FontId::proportional(14.),
+                        tint,
+                    );
+            }
+            if !pitches.is_empty() {
+                canvas.on_hover_text(pitches.join(", "));
+            }
+            let cursor = x + width * self.playhead();
+            if cursor >= r.left() + visible.left() + 110. {
+                paint.vline(cursor, y + 17. ..=y + h, Stroke::new(2., GOLD));
+                paint.circle_filled(pos2(cursor, y + 17.), 3., GOLD);
+            }
+        });
+        if let Some(cycle) = seek {
+            self.audition(ui.ctx(), cycle);
+        }
     }
     pub(super) fn editor(&mut self, ui: &mut Ui) {
         let title = ui

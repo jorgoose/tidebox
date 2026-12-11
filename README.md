@@ -10,7 +10,9 @@ Install current stable Rust. On Ubuntu install the build tools, `pkg-config`, `l
 cargo run --locked --release
 ```
 
-Tidebox starts stopped. **Ctrl+Enter** plays the draft, then applies changes on the next cycle. **Ctrl+.** stops and rewinds. **Ctrl+S** saves a `.tide` file, including unfinished code and mixer settings. Errors leave the last working performance alone. Try **Examples** or **Reference** in the editor. Start with your monitoring level low; meters flag peaks above full scale.
+Tidebox starts stopped. **Ctrl+Enter** plays the draft, then applies changes on the next cycle without restarting unchanged held notes. **Ctrl+.** stops and rewinds, even in the Samples, export and unsaved-changes dialogs. **Ctrl+S** saves a `.tide` file, including unfinished code and mixer settings. Errors leave the last working performance alone. Try **Examples** or **Reference** in the editor. Start with your monitoring level low; meters flag peaks above full scale.
+
+Click a cycle on the arrangement ruler to start the draft there or jump within live playback. **Return to start** brings the first cycle back into view and rewinds without stopping playback. Hover over a note to see its pitch.
 
 ```rhai
 setcpm(24);
@@ -19,7 +21,7 @@ track("Chimes", arrange([2, bells], [2, bells.rev().ply(2)]));
 track("Air", s("noise(3,8,1)").hpf(4100).legato(0.06).gain(0.05));
 ```
 
-Four beats per cycle. Spaces divide time, `~` rests, brackets subdivide, commas layer inside brackets, and `<a b>` alternates cycles. `*3` divides a hit, `!3` duplicates siblings, `@3` weights a slot. `x(3,8,1)` rotates three hits over eight steps right by one. Numeric setters also accept patterns sampled at note onsets. Each section restarts its pattern. `length(8)` overrides the longest arrangement (default four cycles). Use `arrange([[2,a],[4,b],[2,c],[1,d]])` for longer forms. Limits: 20–400 BPM, 32 tracks, 1024 cycles, 100,000 events and 128 simultaneous voices.
+Four beats per cycle. Spaces divide time, `~` rests, brackets subdivide, commas layer inside brackets, and `<a b>` alternates cycles. `*3` divides a hit, `!3` duplicates siblings, `@3` weights a slot. `x(3,8,1)` rotates three hits over eight steps right by one. Numeric setters also accept patterns sampled at note onsets. Each section restarts its pattern. `length(8)` overrides the longest arrangement (default four cycles). `arrange([2,a],[2,b]).slow(2)` lasts eight cycles unless you specify a length. Use `arrange([[2,a],[4,b],[2,c],[1,d]])` for longer forms. Limits: 20–400 BPM, 32 tracks, 1024 cycles, 100,000 events and 128 simultaneous voices.
 
 ## WAV banks
 
@@ -29,7 +31,7 @@ Alternatively, **Fetch used Dirt samples** downloads the pinned manifest and ref
 
 ## Export
 
-**Export** renders the current draft once, even without an output device. Choose a parent folder with no existing `<project>-render` directory. `mix.wav` and optional numbered stems are 48 kHz stereo 32-bit float. Stems include track and master levels; muted or solo-excluded lanes are silent. Float files preserve overs. The device output is clamped.
+**Export** renders the current draft once, even without an output device. Check the track list, choose a parent folder and confirm the proposed destination with **Render**. Subsequent takes use `<project>-render-2`, `<project>-render-3` and so on without overwriting earlier takes. `mix.wav` and optional numbered stems are 48 kHz stereo 32-bit float. Stems include track and master levels; muted or solo-excluded lanes are silent. Float files preserve overs. The device output is clamped.
 
 Run offline tests with `cargo test --locked --all-targets`.
 

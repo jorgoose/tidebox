@@ -38,6 +38,26 @@ fn sections() {
     );
 }
 #[test]
+fn transformed_arrangement_length() {
+    let entry = r#"track("Entry",arrange([2,silence()],[2,note("c4*4")]).slow(2));"#;
+    for prefix in ["", "length(8);"] {
+        let score = compile(&format!("{prefix}{entry}")).unwrap();
+        assert_eq!(score.cycles, 8);
+        let track = &score.tracks[0];
+        assert_eq!(track.sections, [0, 4]);
+        assert_eq!(track.events[0].start, Time::from_integer(4));
+        assert_eq!(track.events.last().unwrap().end, Time::from_integer(8));
+    }
+    let short = compile(&format!("length(4);{entry}")).unwrap();
+    assert!(short.tracks[0].events.is_empty());
+    let too_long = r#"track("T",arrange([512,silence()],[1,note("c4")]).slow(2));"#;
+    assert!(compile(too_long).unwrap_err().contains("1024"));
+    assert_eq!(compile(&format!("length(2);{too_long}")).unwrap().cycles, 2);
+    let fast = compile(r#"track("T",arrange([2,silence()],[1,note("c4")]).fast(2));"#).unwrap();
+    assert_eq!(fast.cycles, 2);
+    assert_eq!(fast.tracks[0].events[0].start, Time::from_integer(1));
+}
+#[test]
 fn triplets() {
     let s = compile(r#"setcpm(34.25);length(600);track("T",note("a4*3"));"#).unwrap();
     for (i, e) in s.tracks[0].events.iter().enumerate() {

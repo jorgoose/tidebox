@@ -31,9 +31,36 @@ fn slug(name: &str) -> String {
         .collect()
 }
 impl Snapshot {
+    fn folder_name(&self) -> String {
+        format!("{}-render", slug(&self.name))
+    }
+
+    pub fn next_destination(&self, parent: &Path) -> PathBuf {
+        let base = self.folder_name();
+        let mut dir = parent.join(&base);
+        let mut take = 2;
+        while dir.symlink_metadata().is_ok() {
+            dir = parent.join(format!("{base}-{take}"));
+            take += 1;
+        }
+        dir
+    }
+
     pub fn bounce(
         self,
         parent: &Path,
+        stems: bool,
+        progress: impl FnMut(u32),
+    ) -> Result<PathBuf, String> {
+        let dir = parent.join(self.folder_name());
+        self.bounce_to(dir, stems, progress)
+    }
+
+    /// Render to the exact directory confirmed by the musician. A concurrent
+    /// export claiming the same name must fail rather than redirect or overwrite.
+    pub fn bounce_to(
+        self,
+        dir: PathBuf,
         stems: bool,
         mut progress: impl FnMut(u32),
     ) -> Result<PathBuf, String> {
@@ -55,7 +82,6 @@ impl Snapshot {
             &self.mix,
             self.master,
         );
-        let dir = parent.join(format!("{}-render", slug(&self.name)));
         fs::create_dir(&dir).map_err(|e| {
             format!(
                 "{}: {e}; choose an unused render destination",

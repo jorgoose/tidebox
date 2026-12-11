@@ -41,7 +41,7 @@ enum Replace {
     Close,
 }
 enum Job {
-    Play(u32),
+    Play(u32, usize),
     Inspect,
     Fetch,
     Preview,
@@ -80,6 +80,7 @@ pub struct Studio {
     help: bool,
     banks: Option<Vec<String>>,
     preview: Option<Snapshot>,
+    destination: Option<PathBuf>,
     progress: Option<u32>,
     stems: bool,
     export_status: Option<Result<PathBuf, String>>,
@@ -127,6 +128,7 @@ impl Studio {
             help: false,
             banks: None,
             preview: None,
+            destination: None,
             progress: None,
             stems: true,
             export_status: None,
@@ -167,6 +169,21 @@ impl Studio {
         self.error = Some(format!("Audio: {e}. Retry or export offline."))
     }
     fn play(&mut self, ctx: &egui::Context) {
+        if self.live_draft == Some(self.draft) || self.requested == Some(self.draft) {
+            return;
+        }
+        self.play_from(ctx, 0)
+    }
+    fn audition(&mut self, ctx: &egui::Context, cycle: usize) {
+        if self.running {
+            if let Some(audio) = &self.audio {
+                audio.seek(cycle)
+            }
+        } else {
+            self.play_from(ctx, cycle)
+        }
+    }
+    fn play_from(&mut self, ctx: &egui::Context, cycle: usize) {
         if self.audio.is_none() {
             match Audio::open() {
                 Ok(a) => self.audio = Some(a),
@@ -184,7 +201,7 @@ impl Studio {
         let audio = self.audio.as_mut().unwrap();
         audio.request(self.generation);
         let rate = audio.rate;
-        self.job(ctx, Job::Play(rate))
+        self.job(ctx, Job::Play(rate, cycle))
     }
     fn job(&mut self, ctx: &egui::Context, job: Job) {
         self.error = None;
@@ -196,7 +213,7 @@ impl Studio {
         let rev = self.draft;
         let name = self.name().to_owned();
         self.message = match job {
-            Job::Play(_) => "Preparing audio",
+            Job::Play(..) => "Preparing audio",
             Job::Inspect => "Reading sample names",
             Job::Fetch => "Fetching referenced WAVs",
             Job::Preview => "Reading arrangement",
@@ -205,12 +222,20 @@ impl Studio {
         std::thread::spawn(move || {
             let score = compile(&doc.source).map(Arc::new);
             let reply = match job {
-                Job::Play(rate) => Reply::Ready(
+                Job::Play(rate, cycle) => Reply::Ready(
                     g,
                     rev,
                     score
                         .and_then(|s| samples::prepare(s, root.as_deref(), false))
-                        .map(|p| Box::new(Renderer::new(p, rate, &doc.mix, doc.master))),
+                        .map(|p| {
+                            let start = cycle.min(p.score.cycles as usize - 1);
+                            let mut renderer =
+                                Box::new(Renderer::new(p, rate, &doc.mix, doc.master));
+                            if start != 0 {
+                                renderer.seek_cycle(start as u64);
+                            }
+                            renderer
+                        }),
                 ),
                 Job::Inspect => Reply::Banks(
                     rev,
@@ -285,6 +310,12 @@ impl Studio {
                 }
                 Reply::Preview(rev, res) if rev == self.draft => match res {
                     Ok(score) => {
+                        self.destination = self
+                            .destination
+                            .as_deref()
+                            .and_then(|dir| dir.parent())
+                            .map(|parent| score.next_destination(parent));
+                        self.export_status = None;
                         self.preview = Some(score);
                         self.message.clear()
                     }
@@ -472,38 +503,62 @@ impl Studio {
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(snapshot) = &self.preview {
-            let info = format!(
-                "{} cycles  /  {:.2} s  /  48 kHz stereo float",
-                snapshot.score.cycles,
-                snapshot.score.frames(48000) as f64 / 48000.
-            );
+            let mut render = false;
+            let mut cancel = false;
             egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
-                ui.heading("Export arrangement");
-                ui.label(info);
+                ui.set_width(420.);
+                ui.heading("Export current draft");
+                if self.running && self.live_draft != Some(self.draft) {
+                    ui.colored_label(GOLD, "Draft differs from playback");
+                }
+                ui.label(format!(
+                    "{} cycles  /  {:.2} s  /  48 kHz stereo float",
+                    snapshot.score.cycles,
+                    snapshot.score.frames(48000) as f64 / 48000.
+                ));
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(140.)
+                    .show(ui, |ui| {
+                        for track in &snapshot.score.tracks {
+                            ui.label(&track.name);
+                        }
+                    });
                 ui.checkbox(&mut self.stems, "Include stems");
+                ui.separator();
+                if ui.button("Choose parent folder…").clicked()
+                    && let Some(parent) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.destination = Some(snapshot.next_destination(&parent));
+                }
+                if let Some(dir) = &self.destination {
+                    ui.label(format!("New folder: {}", dir.display()));
+                }
                 ui.horizontal(|ui| {
-                    if ui.button("Choose parent folder…").clicked()
-                        && let Some(parent) = rfd::FileDialog::new().pick_folder()
-                    {
-                        let snapshot = self.preview.take().unwrap();
-                        let stems = self.stems;
-                        self.progress = Some(0);
-                        let tx = self.tx.clone();
-                        let ctx = ctx.clone();
-                        std::thread::spawn(move || {
-                            let result = snapshot.bounce(&parent, stems, |p| {
-                                let _ = tx.send(Reply::Progress(p));
-                                ctx.request_repaint();
-                            });
-                            let _ = tx.send(Reply::Exported(result));
-                            ctx.request_repaint();
-                        });
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.preview = None
-                    }
+                    render = ui
+                        .add_enabled(self.destination.is_some(), egui::Button::new("Render"))
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
                 });
             });
+            if render {
+                let snapshot = self.preview.take().unwrap();
+                let dir = self.destination.clone().unwrap();
+                let stems = self.stems;
+                self.progress = Some(0);
+                let tx = self.tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let result = snapshot.bounce_to(dir, stems, |p| {
+                        let _ = tx.send(Reply::Progress(p));
+                        ctx.request_repaint();
+                    });
+                    let _ = tx.send(Reply::Exported(result));
+                    ctx.request_repaint();
+                });
+            } else if cancel {
+                self.preview = None;
+            }
         }
         if let Some(status) = &self.export_status {
             let mut open = true;
@@ -622,15 +677,14 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#,
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.confirm = Some(Replace::Close)
         }
-        if self.confirm.is_none() && self.banks.is_none() && self.preview.is_none() {
-            let shortcut = |key| {
-                ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, key)))
-            };
+        let shortcut = |key| {
+            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, key)))
+        };
+        if shortcut(Key::Period) {
+            self.stop()
+        } else if self.confirm.is_none() && self.banks.is_none() && self.preview.is_none() {
             if shortcut(Key::Enter) {
                 self.play(&ctx)
-            }
-            if shortcut(Key::Period) {
-                self.stop()
             }
             if shortcut(Key::S) {
                 self.save(false);
@@ -671,6 +725,41 @@ mod tests {
         for (name, s) in EXAMPLES {
             let score = compile(s).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(score.tracks.iter().all(|t| !t.events.is_empty()))
+        }
+    }
+    #[test]
+    fn stop_keeps_dialogs_and_unsaved_changes() {
+        for modal in ["Save changes?", "Sample banks", "Export current draft"] {
+            let mut app = Studio::new(&egui::Context::default());
+            app.running = true;
+            app.dirty = true;
+            app.requested = Some(app.draft);
+            match modal {
+                "Save changes?" => app.confirm = Some(Replace::New),
+                "Sample banks" => app.banks = Some(vec![]),
+                _ => {
+                    app.doc.source.push_str("\ntrack(\"Bass\",note(\"c2\"));");
+                    app.preview = Some(Snapshot {
+                        score: Arc::new(compile(&app.doc.source).unwrap()),
+                        root: None,
+                        mix: app.doc.mix.clone(),
+                        master: app.doc.master,
+                        name: app.name().into(),
+                    });
+                }
+            }
+            let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+            h.run();
+            if modal == "Export current draft" {
+                h.get_by_label("Bass");
+                assert!(!h.state().score.tracks.iter().any(|t| t.name == "Bass"));
+            }
+            h.key_press_modifiers(Modifiers::CTRL, Key::Period);
+            h.run();
+            h.get_by_label(modal);
+            assert!(!h.state().running);
+            assert!(h.state().requested.is_none());
+            assert!(h.state().dirty && h.state().doc.source.contains("Prism"));
         }
     }
     #[test]

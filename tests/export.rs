@@ -25,6 +25,31 @@ fn wav(dir: &Path, name: &str) -> Vec<f32> {
     r.samples::<f32>().collect::<Result<_, _>>().unwrap()
 }
 #[test]
+fn numbered_takes_never_replace_an_existing_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let score = Arc::new(compile(r#"length(1);track("Lead",note("c4"));"#).unwrap());
+    let take = || Snapshot {
+        score: score.clone(),
+        mix: Mix::new(),
+        master: 0.8,
+        root: None,
+        name: "My Take".into(),
+    };
+    let first = take().next_destination(tmp.path());
+    assert_eq!(first, tmp.path().join("My_Take-render"));
+    std::fs::create_dir(&first).unwrap();
+    let second = take().next_destination(tmp.path());
+    assert_eq!(second, tmp.path().join("My_Take-render-2"));
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(second.join("mix.wav"), b"original").unwrap();
+    assert!(take().bounce_to(second.clone(), true, |_| {}).is_err());
+    assert_eq!(std::fs::read(second.join("mix.wav")).unwrap(), b"original");
+    let third = take().next_destination(tmp.path());
+    let dir = take().bounce_to(third, true, |_| {}).unwrap();
+    assert_eq!(dir, tmp.path().join("My_Take-render-3"));
+    assert!(dir.join("01-Lead.wav").is_file());
+}
+#[test]
 fn aligned_stems_without_device() {
     let tmp = tempfile::tempdir().unwrap();
     let score = Arc::new(compile(SONG).unwrap());

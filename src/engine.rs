@@ -90,7 +90,9 @@ impl Ramp {
         self.gain
     }
 }
-#[derive(Clone, Copy)]
+const POLYPHONY: usize = 128;
+
+#[derive(Clone, Copy, PartialEq)]
 enum Source {
     Sine,
     Triangle,
@@ -105,7 +107,7 @@ enum Source {
         step: f64,
     },
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Hit {
     frame: u64,
     lane: usize,
@@ -184,6 +186,17 @@ impl Hit {
             volume: [e.gain * angle.cos().max(0.), e.gain * angle.sin()],
         }
     }
+    fn active_at(&self, age: u64) -> bool {
+        if age >= self.gate && (age - self.gate) as f32 >= self.release {
+            return false;
+        }
+        match self.source {
+            Source::Clip {
+                start, end, step, ..
+            } => age as f64 * step.abs() < (end - start) as f64,
+            _ => true,
+        }
+    }
     fn level(&self, age: u64) -> f32 {
         let a = age.min(self.gate) as f32;
         let value = if a < self.attack {
@@ -216,6 +229,7 @@ fn blep(p: f32, d: f32) -> f32 {
 fn saw(p: f32, d: f32) -> f32 {
     2. * p - 1. - blep(p, d)
 }
+#[derive(Clone, Copy)]
 struct Voice {
     hit: Hit,
     phases: [f32; 7],
@@ -224,10 +238,30 @@ struct Voice {
     high: Stereo,
 }
 impl Voice {
+    fn new(hit: Hit, index: usize) -> Self {
+        Self {
+            hit,
+            phases: [0.; 7],
+            noise: 0x854163bd ^ (index as u32 + 1),
+            low: [0.; 2],
+            high: [0.; 2],
+        }
+    }
+    fn seek(&mut self, age: u64) {
+        let d = self.hit.phase_step;
+        let phase = |step: f32| (step as f64 * age as f64).fract() as f32;
+        if self.hit.source == Source::Super {
+            for (i, p) in self.phases.iter_mut().enumerate() {
+                *p = phase(d * (1. + (i as f32 - 3.) * 0.003));
+            }
+        } else {
+            self.phases[0] = phase(d);
+        }
+    }
     fn tick(&mut self, frame: u64, samples: &[Sample]) -> Option<Stereo> {
         let h = &self.hit;
         let age = frame - h.frame;
-        if age >= h.gate && (age - h.gate) as f32 >= h.release {
+        if !h.active_at(age) {
             return None;
         }
         let p = self.phases[0];
@@ -241,9 +275,6 @@ impl Voice {
                 step,
             } => {
                 let offset = age as f64 * step.abs();
-                if offset >= (end - start) as f64 {
-                    return None;
-                }
                 let i = offset as usize;
                 let (i, j) = if step > 0. {
                     (start + i, (start + i + 1).min(end - 1))
@@ -308,6 +339,7 @@ pub struct Renderer {
     edges: Vec<u64>,
     samples: Vec<Sample>,
     hits: Vec<Hit>,
+    held: Vec<Vec<usize>>,
     cursor: usize,
     voices: Vec<Voice>,
     ramps: Vec<Ramp>,
@@ -335,9 +367,31 @@ impl Renderer {
             }
         }
         hits.sort_by_key(|h| h.frame);
-        let edges = (0..=score.cycles)
+        let edges: Vec<_> = (0..=score.cycles)
             .map(|i| score.frame(t(i), rate))
             .collect();
+        // Index only voices crossing each boundary. Seeking in the callback must
+        // never scan a whole score, allocate, or render the skipped audio.
+        let mut held = Vec::with_capacity(score.cycles as usize);
+        let mut active: Vec<usize> = Vec::with_capacity(POLYPHONY);
+        let mut cursor = 0;
+        for &edge in &edges[..score.cycles as usize] {
+            while let Some(h) = hits.get(cursor).filter(|h| h.frame < edge) {
+                if active.len() == POLYPHONY {
+                    active.retain(|&i| {
+                        let age = h.frame - hits[i].frame;
+                        age == 0 || hits[i].active_at(age - 1)
+                    });
+                    if active.len() == POLYPHONY {
+                        active.remove(0);
+                    }
+                }
+                active.push(cursor);
+                cursor += 1;
+            }
+            active.retain(|&i| hits[i].active_at(edge - hits[i].frame));
+            held.push(active.clone());
+        }
         let controls = Arc::new(Controls {
             score,
             lanes: (0..lanes).map(|_| Level::default()).collect(),
@@ -365,8 +419,9 @@ impl Renderer {
             edges,
             samples,
             hits,
+            held,
             cursor: 0,
-            voices: Vec::with_capacity(128),
+            voices: Vec::with_capacity(POLYPHONY),
             ramps,
             fade: (rate / 200).max(1),
         }
@@ -378,25 +433,47 @@ impl Renderer {
         self.position == self.edges[self.cycle]
     }
     pub fn seek_cycle(&mut self, ordinal: u64) {
+        self.start_cycle(ordinal, None)
+    }
+    pub(crate) fn start_cycle(&mut self, ordinal: u64, previous: Option<&Self>) {
         self.cycle = (ordinal % (self.edges.len() - 1) as u64) as usize;
         self.position = self.edges[self.cycle];
         self.cursor = self.hits.partition_point(|h| h.frame < self.position);
-        self.voices.clear()
+        self.voices.clear();
+        let mut used = [false; POLYPHONY];
+        for &index in &self.held[self.cycle] {
+            let hit = self.hits[index];
+            // Carry oscillator, filter and noise state across an Apply. Keep the
+            // old voices intact for the crossfade, including duplicate unisons.
+            if let Some(old) = previous
+                && old.position == self.position
+                && let Some((i, v)) = old.voices.iter().enumerate().find(|(i, v)| {
+                    !used[*i]
+                        && Hit {
+                            lane: hit.lane,
+                            ..v.hit
+                        } == hit
+                        && old.controls.score.tracks[v.hit.lane].name
+                            == self.controls.score.tracks[hit.lane].name
+                })
+            {
+                used[i] = true;
+                self.voices.push(Voice { hit, ..*v });
+            } else {
+                let mut voice = Voice::new(hit, index);
+                voice.seek(self.position - hit.frame);
+                self.voices.push(voice);
+            }
+        }
     }
     pub fn render(&mut self) -> Stereo {
         let frame = self.position;
         while let Some(&hit) = self.hits.get(self.cursor).filter(|h| h.frame == frame) {
-            if self.voices.len() == 128 {
+            if self.voices.len() == POLYPHONY {
                 self.voices.remove(0);
             }
+            self.voices.push(Voice::new(hit, self.cursor));
             self.cursor += 1;
-            self.voices.push(Voice {
-                hit,
-                phases: [0.; 7],
-                noise: 0x854163bd ^ (self.cursor as u32),
-                low: [0.; 2],
-                high: [0.; 2],
-            })
         }
         self.parts.fill([0.; 2]);
         self.voices.retain_mut(|v| {

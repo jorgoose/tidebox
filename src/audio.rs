@@ -20,6 +20,8 @@ struct Clock {
     position: AtomicU64,
     lost: AtomicBool,
     stop: AtomicBool,
+    // Zero means no seek; cycle numbers here are one-based.
+    seek: AtomicU64,
 }
 struct Callback {
     clock: Arc<Clock>,
@@ -52,6 +54,15 @@ impl Callback {
             self.clock.position.store(0, Relaxed);
             self.clock.active.store(0, Release)
         }
+        if let Some(cycle) = self.clock.seek.swap(0, AcqRel).checked_sub(1)
+            && let Some(current) = &mut self.current
+        {
+            current.renderer.seek_cycle(cycle);
+            self.ordinal = cycle;
+            if let Some(tail) = self.tail.take() {
+                self.retire(tail);
+            }
+        }
         while let Ok(r) = self.ready.pop() {
             if let Some(old) = self.pending.replace(r) {
                 self.retire(old)
@@ -70,7 +81,11 @@ impl Callback {
         if self.pending.is_some() && self.current.as_ref().is_none_or(|r| r.renderer.boundary()) {
             let mut next = self.pending.take().unwrap();
             if next.number == self.clock.wanted.load(Acquire) {
-                next.renderer.seek_cycle(self.ordinal);
+                if let Some(old) = &self.current {
+                    next.renderer.start_cycle(self.ordinal, Some(&old.renderer));
+                } else {
+                    self.ordinal = next.renderer.cycle as u64;
+                }
                 self.tail = self.current.replace(next);
                 self.left = self.fade;
                 self.clock
@@ -211,8 +226,12 @@ impl Audio {
             self.outstanding += 1
         }
     }
+    pub fn seek(&self, cycle: usize) {
+        self.clock.seek.store(cycle as u64 + 1, Release)
+    }
     pub fn stop(&mut self) {
         self.request(0);
+        self.clock.seek.store(0, Release);
         self.clock.stop.store(true, Release)
     }
     pub fn lost(&self) -> bool {
@@ -260,6 +279,69 @@ mod tests {
         cb.fill(&mut buf, 1);
         assert!(buf.iter().all(|v| *v == 0.));
         assert_eq!((a.position(), a.active()), (0, 0))
+    }
+    #[test]
+    fn applying_does_not_retrigger_or_drop_held_voices() {
+        let halo = include_str!("../examples/halo.rhai");
+        let mut mix = Mix::new();
+        mix.entry("Shore".into()).or_default().solo = true;
+        let build = |src: &str| {
+            let score = compile(src).unwrap();
+            let prepared = prepare(score.into(), None, false).unwrap();
+            Box::new(Renderer::new(prepared, 8000, &mix, 0.8))
+        };
+        let mut control = build(halo);
+        let mut expected = vec![0.; 120_000];
+        for pair in expected.chunks_exact_mut(2) {
+            pair.copy_from_slice(&control.render());
+        }
+        assert!(expected[80_000..100_000].iter().any(|x| x.abs() > 0.01));
+        for src in [halo.to_owned(), halo.replace("gain(0.10)", "gain(0.05)")] {
+            let (mut a, mut cb) = Audio::pair(8000);
+            a.request(1);
+            a.submit(1, build(halo));
+            let mut actual = vec![0f32; expected.len()];
+            cb.fill(&mut actual[..40_000], 2);
+            a.request(2);
+            a.submit(2, build(&src));
+            cb.fill(&mut actual[40_000..], 2);
+            assert_eq!(a.active(), 2);
+            assert!(actual.iter().zip(&expected).all(|(x, y)| x == y));
+        }
+    }
+    #[test]
+    fn seek_restores_held_notes_and_updates_the_next_apply() {
+        let song = r#"length(32);track("Held",note("c3").slow(4).attack(1));"#;
+        let build = || {
+            let score = compile(song).unwrap();
+            Box::new(Renderer::new(
+                prepare(score.into(), None, false).unwrap(),
+                8000,
+                &Mix::new(),
+                0.8,
+            ))
+        };
+        let (mut a, mut cb) = Audio::pair(8000);
+        let mut first = build();
+        first.seek_cycle(24);
+        a.request(1);
+        a.submit(1, first);
+        let mut buf = [0f32; 512];
+        cb.fill(&mut buf, 1);
+        assert_eq!(a.position(), 24 * 16000 + 512);
+        a.seek(25);
+        cb.fill(&mut buf, 1);
+        assert_eq!(a.position(), 25 * 16000 + 512);
+        assert!(buf[..64].iter().any(|x| x.abs() > 0.05));
+        a.request(2);
+        a.submit(2, build());
+        let mut applied = vec![0f32; 16000];
+        cb.fill(&mut applied, 1);
+        assert_eq!((a.active(), a.position()), (2, 26 * 16000 + 512));
+        assert!(applied[15900..].iter().any(|x| x.abs() > 0.05));
+        a.seek(0);
+        cb.fill(&mut buf, 1);
+        assert_eq!(a.position(), 512);
     }
     #[test]
     fn chunks() {

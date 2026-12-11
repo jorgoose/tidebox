@@ -51,10 +51,17 @@ impl Pattern {
         if self.depth >= 64 {
             return Err("pattern depth exceeds 64".into());
         }
+        // Zero denotes an unbounded pattern, not a one-cycle arrangement.
+        // Check the final inferred length only after any explicit override.
+        let length = match &op {
+            Op::Transform(_, "slow", n) => self.length.saturating_mul(*n),
+            Op::Transform(_, "fast", n) => self.length / n + i64::from(self.length % n != 0),
+            _ => self.length,
+        };
         Ok(Self {
             node: Rc::new(op),
             depth: self.depth + 1,
-            length: self.length,
+            length,
         })
     }
     fn cycle(&self, c: i64, b: &mut Budget, sections: &mut Vec<i64>) -> Result<Vec<Event>> {
@@ -394,6 +401,9 @@ pub fn compile(source: &str) -> Result<Score, Diagnostic> {
             .filter(|n| *n > 0)
             .unwrap_or(4)
     });
+    if cycles > 1024 {
+        return Err("Inferred arrangement exceeds 1024 cycles; set length explicitly".into());
+    }
     let mut tracks = vec![];
     let mut budget = Budget(1_000_000);
     let mut remaining = 100_000;
