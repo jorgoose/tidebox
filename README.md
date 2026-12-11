@@ -1,0 +1,38 @@
+# Tidebox
+
+A native Rust live-coding DAW. Write Rhai patterns, apply them at cycle boundaries and bounce the arrangement as a stereo mix and aligned stems. The notation is inspired by Tidal and Strudel; this isn't a JavaScript or Haskell runtime.
+
+## Run
+
+Install current stable Rust. On Ubuntu install the build tools, `pkg-config`, `libasound2-dev`, and a working X11 or Wayland desktop with OpenGL and a file-picker portal. From the checkout:
+
+```sh
+cargo run --locked --release
+```
+
+Tidebox starts stopped. **Ctrl+Enter** plays the draft, then applies changes on the next cycle. **Ctrl+.** stops and rewinds. **Ctrl+S** saves a `.tide` file, including unfinished code and mixer settings. Errors leave the last working performance alone. Try **Examples** or **Reference** in the editor. Start with your monitoring level low; meters flag peaks above full scale.
+
+```rhai
+setcpm(24);
+let bells = n("0 4 [7 6] ~").scale("D4:dorian").s("triangle");
+track("Chimes", arrange([2, bells], [2, bells.rev().ply(2)]));
+track("Air", s("noise(3,8,1)").hpf(4100).legato(0.06).gain(0.05));
+```
+
+Four beats per cycle. Spaces divide time, `~` rests, brackets subdivide, commas layer inside brackets, and `<a b>` alternates cycles. `*3` divides a hit, `!3` duplicates siblings, `@3` weights a slot. `x(3,8,1)` rotates three hits over eight steps right by one. Numeric setters also accept patterns sampled at note onsets. Each section restarts its pattern. `length(8)` overrides the longest arrangement (default four cycles). Use `arrange([[2,a],[4,b],[2,c],[1,d]])` for longer forms. Limits: 20–400 BPM, 32 tracks, 1024 cycles, 100,000 events and 128 simultaneous voices.
+
+## WAV banks
+
+The first three examples only need the built-in instruments. For **Footprints**, open **Samples**. Choose a session-local folder containing `name/*.wav` in lexical order or a Dirt-Samples root with `strudel.json`. `s("bd:1")` chooses the second sample, wrapping by bank size. Local banks take precedence. For one-shots, `.begin(0.2).end(0.8).speed(-1)` reverses the middle slice; `.legato(1)` explicitly gates it.
+
+Alternatively, **Fetch used Dirt samples** downloads the pinned manifest and referenced WAV files to the user cache. No automatic downloading. Samples are not bundled, embedded in projects, or covered by Tidebox's licenses. Check rights at [Dirt-Samples](https://github.com/tidalcycles/Dirt-Samples/tree/c74fc80f8db8038f6a33648ffef5ac00a07ad402) before use or distribution.
+
+## Export
+
+**Export** renders the current draft once, even without an output device. Choose a parent folder with no existing `<project>-render` directory. `mix.wav` and optional numbered stems are 48 kHz stereo 32-bit float. Stems include track and master levels; muted or solo-excluded lanes are silent. Float files preserve overs. The device output is clamped.
+
+Run offline tests with `cargo test --locked --all-targets`.
+
+## License
+
+MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).

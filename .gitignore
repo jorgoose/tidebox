@@ -1,0 +1,6 @@
+/.host/
+/.cargo/config.toml
+/target/
+*.tide
+*.wav
+*-render/

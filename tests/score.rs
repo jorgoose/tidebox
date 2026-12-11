@@ -1,0 +1,91 @@
+use tidebox::{compile, pattern::Time};
+fn lane(p: &str) -> tidebox::Track {
+    compile(&format!(r#"length(1);track("T",{p});"#))
+        .unwrap()
+        .tracks
+        .remove(0)
+}
+#[test]
+fn timing() {
+    let starts = |p| lane(p).events.iter().map(|e| e.start).collect::<Vec<_>>();
+    let q = Time::new;
+    assert_eq!(
+        starts(r#"s("bd [hh hh] ~ [sn,cp]")"#),
+        [q(0, 1), q(1, 4), q(3, 8), q(3, 4), q(3, 4)]
+    );
+    assert_eq!(starts(r#"s("a@3 b")"#)[1], q(3, 4));
+    assert_eq!(starts(r#"s("x(3,8,1)")"#), [q(1, 8), q(4, 8), q(7, 8)]);
+    assert_eq!(starts(r#"s("[a*2!2] b")"#)[3], q(3, 8));
+    assert_eq!(
+        starts(r#"note("c4").struct("x x ~ x").mask("1 0 1 1")"#),
+        [q(0, 1), q(3, 4)]
+    );
+    assert_eq!(
+        lane(r#"n("-1").scale("C3:minor")"#).events[0].pitch,
+        Some(46.)
+    );
+    assert_eq!(starts(r#"s("a ~").rev().fast(2)"#), [q(1, 4), q(3, 4)]);
+}
+#[test]
+fn sections() {
+    let s=compile(r#"let a=note("<c4 db4>");let b=note("d4");let c=note("f4");track("T",arrange([8,a],[8,b],[16,c]));"#).unwrap();
+    assert_eq!(s.cycles, 32);
+    let tr = &s.tracks[0];
+    assert_eq!(tr.sections, [0, 8, 16]);
+    assert_eq!(
+        [0, 1, 8, 16].map(|i| tr.events[i].pitch.unwrap()),
+        [60., 61., 62., 65.]
+    );
+}
+#[test]
+fn triplets() {
+    let s = compile(r#"setcpm(34.25);length(600);track("T",note("a4*3"));"#).unwrap();
+    for (i, e) in s.tracks[0].events.iter().enumerate() {
+        assert_eq!(
+            s.frame(e.start, 48000),
+            (i as f64 * 3840000. / 137.).round() as u64
+        )
+    }
+}
+#[test]
+fn errors() {
+    for p in [
+        r#"note("[c4")"#,
+        r#"note("db9!")"#,
+        r#"s("a*0")"#,
+        r#"s("a??")"#,
+        r#"s("a").fast(0)"#,
+        r#"s("a*100001")"#,
+        r#"s("a").gain(-1)"#,
+        r#"note("c11")"#,
+        r#"s("x").speed(0)"#,
+    ] {
+        assert!(compile(&format!(r#"track("T",{p});"#)).is_err(), "{p}")
+    }
+    for src in [
+        "loop {}",
+        r#"track("T",s("a"));track("T",silence());"#,
+        &format!(r#"track("T",s("{}x{}"));"#, "[".repeat(66), "]".repeat(66)),
+    ] {
+        assert!(compile(src).is_err())
+    }
+    let msg = compile("\ntrack(\"T\",note(\"bad\"));").unwrap_err();
+    assert!(msg.contains("offset") && msg.contains("line 2"), "{msg}");
+}
+
+#[test]
+fn compound_limits_and_slow_controls() {
+    let deep = format!("[x{}]{}", "*1".repeat(34), "*1".repeat(34));
+    assert!(compile(&format!(r#"track("T",s("{deep}"));"#)).is_err());
+    assert!(compile(r#"track("T",n("2").s("sine"));"#).is_err());
+    let score = compile(
+        r#"length(3);track("T",note("<c4 d4>").slow(2).struct("x ~ x ~").gain("<0.2 0.4>"));"#,
+    )
+    .unwrap();
+    let events = &score.tracks[0].events;
+    assert_eq!(events.len(), 6);
+    assert_eq!(events[2].start, Time::from_integer(1));
+    assert_eq!(events[2].gain, 0.4);
+    assert_eq!(events[4].pitch, Some(62.));
+    assert_eq!(events[5].start, Time::new(5, 2));
+}
