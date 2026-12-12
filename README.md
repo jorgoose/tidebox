@@ -20,6 +20,10 @@ Drag across the ruler, open **Regions**, enter a name and choose **Add region**.
 
 Overlapping regions stack in separate rows. **Regions → Edit** lets you rename a region, replace its cycles with the current selection or remove it. Shortening the arrangement keeps out-of-range regions in the list until you edit them or extend the arrangement again.
 
+**Auto** beside a track opens its gain and pan lanes. Click to add a point, drag it to move it, or right-click it to remove it. Points snap to beats. Hold **Shift** to snap to whole cycles, including named region boundaries. The left column shows the cycle, beat and value under the pointer. Between points the value changes linearly; before the first and after the last it stays constant.
+
+Gain multiplies the mixer level (0–2×, middle is 1×). Pan balances the track's stereo signal (up for right, down for left, middle preserves the score's pan). Empty lanes are neutral. Edits affect playback immediately without Apply. Automation follows track names, saves with the project and is included in the mix and stems. Points beyond a shortened arrangement are preserved but inactive.
+
 **Edit** includes comment (**Ctrl+/**), duplicate (**Ctrl+D**), move lines (**Alt+Up/Down**), Find/Replace (**Ctrl+F/H**) and font size (**Ctrl++/−/0**). **F3** and **Shift+F3** step through matches. Click a diagnostic to select the problem. The bottom rail distinguishes queued edits from audible code. **File → Restore last played source** brings back the last acknowledged submission, not later edits. Undo reverses the replacement.
 
 After an interruption, **Recover** opens the unsaved score, mix and regions as a stopped, untitled copy. **Later** keeps the backup. **Discard** deletes only that backup. Recovery is not version history; save your projects separately.

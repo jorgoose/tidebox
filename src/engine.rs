@@ -1,6 +1,6 @@
 use crate::{
     Score,
-    pattern::{Event, t},
+    pattern::{Event, Time},
     samples::{Prepared, Sample},
 };
 use serde::{Deserialize, Serialize};
@@ -8,17 +8,29 @@ use std::{
     collections::BTreeMap,
     f32::consts::{FRAC_PI_2, TAU},
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        Arc, OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
 };
 pub type Stereo = [f32; 2];
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct Point {
+    /// Absolute beat from the start of the arrangement (four beats per cycle).
+    pub beat: usize,
+    pub value: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Fader {
     pub gain: f32,
     pub mute: bool,
     pub solo: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gain_curve: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pan_curve: Vec<Point>,
 }
 impl Default for Fader {
     fn default() -> Self {
@@ -26,16 +38,59 @@ impl Default for Fader {
             gain: 1.,
             mute: false,
             solo: false,
+            gain_curve: Vec::new(),
+            pan_curve: Vec::new(),
         }
     }
 }
 pub type Mix = BTreeMap<String, Fader>;
+fn curve_values(points: &[Point], end: usize, default: f32) -> impl Iterator<Item = f32> + '_ {
+    let points = &points[..points.partition_point(|p| p.beat <= end)];
+    let mut next = 0;
+    (0..=end).map(move |beat| {
+        if points.get(next).is_some_and(|p| p.beat == beat) {
+            next += 1;
+        }
+        if next == 0 {
+            return points.first().map_or(default, |p| p.value);
+        }
+        let a = points[next - 1];
+        let Some(b) = points.get(next) else {
+            return a.value;
+        };
+        a.value + (b.value - a.value) * ((beat - a.beat) as f32 / (b.beat - a.beat) as f32)
+    })
+}
+
 #[derive(Default)]
 struct Level {
     target: AtomicU32,
     peak: AtomicU32,
+    // Published once by the control thread. Each beat's gain and pan travel
+    // together; the audio thread never takes ownership of editable vectors.
+    automation: OnceLock<Box<[AtomicU64]>>,
 }
 impl Level {
+    fn automate(&self, fader: &Fader, beats: usize) {
+        if self.automation.get().is_none()
+            && fader.gain_curve.is_empty()
+            && fader.pan_curve.is_empty()
+        {
+            return;
+        }
+        let values = curve_values(&fader.gain_curve, beats, 1.)
+            .zip(curve_values(&fader.pan_curve, beats, 0.5))
+            .map(|(gain, pan)| (u64::from(gain.to_bits()) << 32) | u64::from(pan.to_bits()));
+        if let Some(table) = self.automation.get() {
+            for (slot, value) in table.iter().zip(values) {
+                slot.store(value, Relaxed);
+            }
+        } else {
+            self.automation
+                .get_or_init(|| values.map(AtomicU64::new).collect());
+        }
+    }
+
     fn measure(&self, s: Stereo) {
         let p = s[0].abs().max(s[1].abs()).to_bits();
         if p > self.peak.load(Relaxed) {
@@ -55,8 +110,9 @@ impl Controls {
             .tracks
             .iter()
             .any(|tr| mix.get(&tr.name).is_some_and(|f| f.solo));
+        let default = Fader::default();
         for (tr, l) in self.score.tracks.iter().zip(&self.lanes) {
-            let f = mix.get(&tr.name).copied().unwrap_or_default();
+            let f = mix.get(&tr.name).unwrap_or(&default);
             let gain = if f.mute || solo && !f.solo {
                 0.
             } else {
@@ -65,6 +121,19 @@ impl Controls {
             l.target.store(gain.to_bits(), Relaxed)
         }
     }
+    pub fn update_automation(&self, mix: &Mix, track: Option<&str>) {
+        let default = Fader::default();
+        for (tr, level) in self.score.tracks.iter().zip(&self.lanes) {
+            if track.is_some_and(|name| name != tr.name) {
+                continue;
+            }
+            level.automate(
+                mix.get(&tr.name).unwrap_or(&default),
+                self.score.cycles as usize * 4,
+            );
+        }
+    }
+
     pub fn peak(&self, lane: Option<usize>) -> f32 {
         let l = lane.map_or(&self.master, |i| &self.lanes[i]);
         f32::from_bits(l.peak.swap(0, Relaxed))
@@ -75,8 +144,34 @@ struct Ramp {
     gain: f32,
     target: f32,
     left: u32,
+    automation: [f32; 2],
 }
 impl Ramp {
+    fn automate(
+        &mut self,
+        table: &[AtomicU64],
+        beat: usize,
+        fraction: f32,
+        limit: f32,
+        part: &mut Stereo,
+    ) {
+        let unpack = |i: usize| {
+            let v = table[i].load(Relaxed);
+            [f32::from_bits((v >> 32) as u32), f32::from_bits(v as u32)]
+        };
+        let a = unpack(beat);
+        let b = unpack(beat + 1);
+        for k in 0..2 {
+            let target = a[k] + (b[k] - a[k]) * fraction;
+            // Limit discontinuities from live edits, not the curve itself.
+            let last = self.automation[k];
+            self.automation[k] = target.clamp(last - limit, last + limit);
+        }
+        let [gain, pan] = self.automation;
+        part[0] *= gain * (2. * (1. - pan)).min(1.);
+        part[1] *= gain * (2. * pan).min(1.);
+    }
+
     fn step(&mut self, level: &Level, fade: u32) -> f32 {
         let x = f32::from_bits(level.target.load(Relaxed));
         if x != self.target {
@@ -373,7 +468,10 @@ pub struct Renderer {
     pub position: u64,
     pub cycle: usize,
     pub parts: Vec<Stereo>,
-    edges: Vec<u64>,
+    beats: Vec<u64>,
+    beat: usize,
+    jumped: bool,
+    edit_step: f32,
     region: Option<std::ops::Range<usize>>,
     bounds: std::ops::Range<u64>,
     samples: Vec<Sample>,
@@ -406,15 +504,15 @@ impl Renderer {
             }
         }
         hits.sort_by_key(|h| h.frame);
-        let edges: Vec<_> = (0..=score.cycles)
-            .map(|i| score.frame(t(i), rate))
+        let beats: Vec<_> = (0..=4 * score.cycles)
+            .map(|i| score.frame(Time::new(i, 4), rate))
             .collect();
         // Index only voices crossing each boundary. Seeking in the callback must
         // never scan a whole score, allocate, or render the skipped audio.
         let mut held = Vec::with_capacity(score.cycles as usize);
         let mut active: Vec<usize> = Vec::with_capacity(POLYPHONY);
         let mut cursor = 0;
-        for &edge in &edges[..score.cycles as usize] {
+        for &edge in beats[..beats.len() - 1].iter().step_by(4) {
             while let Some(h) = hits.get(cursor).filter(|h| h.frame < edge) {
                 if active.len() == POLYPHONY {
                     active.retain(|&i| {
@@ -437,6 +535,7 @@ impl Renderer {
             master: Level::default(),
         });
         controls.update(mix, master);
+        controls.update_automation(mix, None);
         let ramps = controls
             .lanes
             .iter()
@@ -446,6 +545,7 @@ impl Renderer {
                     gain,
                     target: gain,
                     left: 0,
+                    automation: [1., 0.5],
                 }
             })
             .collect();
@@ -456,8 +556,11 @@ impl Renderer {
             cycle: 0,
             parts: vec![[0.; 2]; lanes],
             region: None,
-            bounds: 0..*edges.last().unwrap(),
-            edges,
+            bounds: 0..*beats.last().unwrap(),
+            beats,
+            beat: 0,
+            jumped: true,
+            edit_step: 2. / (rate / 200).max(1) as f32,
             samples,
             hits,
             held,
@@ -468,20 +571,20 @@ impl Renderer {
         }
     }
     pub fn frames(&self) -> u64 {
-        *self.edges.last().unwrap()
+        *self.beats.last().unwrap()
     }
     pub fn boundary(&self) -> bool {
-        self.position == self.edges[self.cycle]
+        self.position == self.beats[4 * self.cycle]
     }
     pub(crate) fn looping(&self) -> bool {
         self.region.is_some()
     }
     pub(crate) fn set_loop(&mut self, range: Option<std::ops::Range<usize>>) {
-        self.region = range.filter(|r| !r.is_empty() && r.end < self.edges.len());
-        self.bounds = self
-            .region
-            .as_ref()
-            .map_or(0..self.frames(), |r| self.edges[r.start]..self.edges[r.end]);
+        self.region =
+            range.filter(|r| !r.is_empty() && r.end <= self.controls.score.cycles as usize);
+        self.bounds = self.region.as_ref().map_or(0..self.frames(), |r| {
+            self.beats[4 * r.start]..self.beats[4 * r.end]
+        });
         if let Some(r) = &self.region
             && !r.contains(&self.cycle)
         {
@@ -492,13 +595,15 @@ impl Renderer {
         self.start_cycle(ordinal, None)
     }
     pub(crate) fn start_cycle(&mut self, ordinal: u64, previous: Option<&Self>) {
-        self.cycle = (ordinal % (self.edges.len() - 1) as u64) as usize;
+        self.cycle = (ordinal % self.controls.score.cycles as u64) as usize;
         if let Some(r) = &self.region
             && !r.contains(&self.cycle)
         {
             self.cycle = r.start;
         }
-        self.position = self.edges[self.cycle];
+        self.beat = 4 * self.cycle;
+        self.position = self.beats[self.beat];
+        self.jumped = true;
         self.cursor = self.hits.partition_point(|h| h.frame < self.position);
         self.voices.clear();
         let mut used = [false; POLYPHONY];
@@ -551,9 +656,17 @@ impl Renderer {
             / self.fade as f32)
             .min(1.);
         let mut sum = [0.; 2];
+        let start = self.beats[self.beat];
+        let end = self.beats[self.beat + 1];
+        let fraction = (frame - start) as f32 / (end - start) as f32;
+        let limit = if self.jumped { 2. } else { self.edit_step };
+        self.jumped = false;
         for (i, part) in self.parts.iter_mut().enumerate() {
             let level = &self.controls.lanes[i];
             let gain = self.ramps[i].step(level, self.fade) * edge;
+            if let Some(table) = level.automation.get() {
+                self.ramps[i].automate(table, self.beat, fraction, limit, part);
+            }
             for k in 0..2 {
                 part[k] *= gain;
                 sum[k] += part[k]
@@ -562,8 +675,9 @@ impl Renderer {
         }
         self.controls.master.measure(sum);
         self.position += 1;
-        if self.position == self.edges[self.cycle + 1] {
-            self.cycle += 1;
+        if self.position == end {
+            self.beat += 1;
+            self.cycle = self.beat / 4;
             if self.position == self.bounds.end {
                 self.seek_cycle(self.region.as_ref().map_or(0, |r| r.start as u64))
             }
@@ -574,6 +688,77 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn beat_automation_follows_seeks_loops_and_live_edits() {
+        let score = Arc::new(
+            crate::compile(r#"setcpm(60);length(3);track("A",note("a4").s("square").gain(0.2));"#)
+                .unwrap(),
+        );
+        let render = |mix: &Mix| {
+            Renderer::new(
+                crate::samples::prepare(score.clone(), None, false).unwrap(),
+                8000,
+                mix,
+                0.8,
+            )
+        };
+        let mut mix = Mix::new();
+        let f = mix.entry("A".into()).or_default();
+        f.gain = 0.5;
+        let mut dry = render(&mix);
+        let f = mix.get_mut("A").unwrap();
+        f.gain_curve = vec![
+            Point {
+                beat: 2,
+                value: 0.5,
+            },
+            Point {
+                beat: 6,
+                value: 1.5,
+            },
+        ];
+        f.pan_curve = vec![Point { beat: 2, value: 0. }, Point { beat: 6, value: 1. }];
+        let mut wet = render(&mix);
+        for frame in 0..16000 {
+            let [l, r] = dry.render();
+            let pan = ((frame as f32 - 4000.) / 8000.).clamp(0., 1.);
+            let gain = 0.5 + pan;
+            let got = wet.render();
+            assert!((got[0] - l * gain * (2. * (1. - pan)).min(1.)).abs() < 1e-6);
+            assert!((got[1] - r * gain * (2. * pan).min(1.)).abs() < 1e-6);
+        }
+        wet.seek_cycle(0);
+        let energy = |renderer: &mut Renderer| {
+            let mut total = [0.; 2];
+            for _ in 0..256 {
+                let [l, r] = renderer.render();
+                total[0] += l.abs();
+                total[1] += r.abs();
+            }
+            total
+        };
+        let [l, r] = energy(&mut wet);
+        assert!(l > 0.1 && r == 0.);
+        wet.set_loop(Some(2..3));
+        for _ in 0..8000 {
+            wet.render();
+        }
+        let [l, r] = energy(&mut wet);
+        assert!(r > 0.1 && l == 0.);
+        let f = mix.get_mut("A").unwrap();
+        f.gain_curve.clear();
+        f.pan_curve = vec![Point {
+            beat: 13,
+            value: 1.,
+        }];
+        wet.controls.update_automation(&mix, Some("A"));
+        for _ in 0..40 {
+            wet.render();
+        }
+        let [l, r] = energy(&mut wet);
+        assert!(l > 0.1 && (l - r).abs() < 1e-5);
+    }
+
     #[test]
     fn release_and_slice() {
         let mut e=crate::compile(r#"track("A",s("bd").speed(-1).begin(0.25).end(0.75).gain(1).pan(0).attack(0).decay(0).sustain(1));"#).unwrap().tracks.remove(0).events.remove(0);

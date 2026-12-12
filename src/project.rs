@@ -48,6 +48,17 @@ impl Project {
         {
             return Err("Invalid name or fader outside 0..2".into());
         }
+        for fader in self.mix.values() {
+            for (points, max) in [(&fader.gain_curve, 2.), (&fader.pan_curve, 1.)] {
+                if points
+                    .iter()
+                    .any(|p| p.beat > 4096 || !(0.0..=max).contains(&p.value))
+                    || points.windows(2).any(|p| p[0].beat >= p[1].beat)
+                {
+                    return Err("Invalid automation value or beat order".into());
+                }
+            }
+        }
         // A draft can be unfinished or shorter than its saved regions.
         let mut names = HashSet::new();
         for region in &self.regions {
@@ -102,6 +113,36 @@ mod tests {
         }
         assert_eq!(Project::open(&path).unwrap(), doc);
     }
+    #[test]
+    fn old_faders_are_neutral_and_invalid_curves_cannot_overwrite_a_project() {
+        use crate::engine::Point;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mix.tide");
+        fs::write(&path, r#"{"version":1,"source":"","master":1,"mix":{"A":{"gain":0.5,"solo":false,"mute":false}}}"#).unwrap();
+        let mut doc = Project::open(&path).unwrap();
+        let f = doc.mix.get_mut("A").unwrap();
+        assert!(f.gain_curve.is_empty() && f.pan_curve.is_empty());
+        f.gain_curve.push(Point {
+            beat: 4096,
+            value: 2.,
+        });
+        f.pan_curve.push(Point {
+            beat: 4,
+            value: 0.5,
+        });
+        doc.save(&path).unwrap();
+        for (beat, value) in [(0, 0.), (4, 1.), (4097, 1.), (5, 1.01), (5, -0.1)] {
+            let mut bad = doc.clone();
+            bad.mix
+                .get_mut("A")
+                .unwrap()
+                .pan_curve
+                .push(Point { beat, value });
+            assert!(bad.save(&path).is_err());
+        }
+        assert_eq!(Project::open(&path).unwrap(), doc);
+    }
+
     #[test]
     fn draft() {
         let tmp = tempfile::tempdir().unwrap();

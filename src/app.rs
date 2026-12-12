@@ -8,6 +8,7 @@ use std::time::Instant;
 mod theme;
 mod transport;
 use theme::*;
+mod automation;
 mod mixer;
 mod regions;
 mod timeline;
@@ -96,6 +97,7 @@ pub struct Studio {
     reveal_lane: bool,
     lane_ends: Vec<Vec<f32>>,
     region_lanes: Vec<Vec<usize>>,
+    automation: automation::Editor,
     region_dialog: Option<regions::Editor>,
     reveal_region: Option<usize>,
     meters: Vec<mixer::Meter>,
@@ -236,6 +238,7 @@ impl Studio {
             reveal_lane: false,
             lane_ends: Vec::new(),
             region_lanes: Vec::new(),
+            automation: automation::Editor::default(),
             region_dialog: None,
             reveal_region: None,
             meters: Vec::new(),
@@ -336,6 +339,7 @@ impl Studio {
     fn score_installed(&mut self) {
         self.lane_ends = self.score.tracks.iter().map(timeline::end_index).collect();
         self.layout_regions();
+        self.automation.layout(&self.score.tracks);
         self.meters.clear();
         self.meters
             .resize(self.score.tracks.len() + 1, mixer::Meter::default());
@@ -638,6 +642,7 @@ impl Studio {
                         Ok((r, source)) => {
                             self.pending_source = Some(source);
                             r.controls.update(&self.doc.mix, self.doc.master);
+                            r.controls.update_automation(&self.doc.mix, None);
                             self.queued = Some((g, r.controls.clone()));
                             self.audio.as_mut().unwrap().submit(g, r);
                         }
@@ -776,6 +781,7 @@ impl Studio {
         self.close_browser();
         self.preview = None;
         self.region_dialog = None;
+        self.automation = automation::Editor::default();
         self.zoom = 1.;
         self.clear_loop();
         self.diagnostic = None;
@@ -922,7 +928,7 @@ impl Studio {
                 ui.heading("Save changes?");
                 ui.add(egui::Label::new(self.name()).truncate())
                     .on_hover_text(self.name());
-                ui.weak("Discard loses unsaved score, mixer and region changes.");
+                ui.weak("Discard loses unsaved score, mix, automation and region changes.");
                 footer(ui, |ui| {
                     if ui.add(primary("Save")).clicked() {
                         self.confirm = None;
@@ -1008,6 +1014,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                     });
                     ui.separator();
                     ui.label("Ruler: click to audition, drag to select cycles. Save ranges with Regions. Click a marker to select it for Loop or Export.");
+                    ui.label("Auto opens gain and pan curves. Click to add, drag to move, right-click to remove. Hold Shift to snap to cycles.");
                     ui.label("In File, Restore last played source replaces the draft. Undo to reverse.");
                 }
                 }

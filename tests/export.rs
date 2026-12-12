@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 use tidebox::{
     compile,
-    engine::{Mix, Renderer},
+    engine::{Mix, Point, Renderer},
     export::Snapshot,
     pattern::Time,
     samples,
@@ -160,6 +160,64 @@ fn selected_mix_and_stems_are_bit_exact_crops() {
             for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "{name} sample {i}");
             }
+        }
+    }
+}
+
+#[test]
+fn automated_stems_follow_track_names_and_absolute_crop_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let score = Arc::new(
+        compile(
+            r#"setcpm(34.25);length(3);
+        track("B",note("c4").gain(0.1));track("A",note("a3").gain(0.1));"#,
+        )
+        .unwrap(),
+    );
+    let snapshot = || {
+        let mut s = take(&score);
+        let a = s.mix.entry("A".into()).or_default();
+        a.pan_curve = vec![Point { beat: 4, value: 0. }, Point { beat: 8, value: 1. }];
+        a.gain_curve = vec![
+            Point { beat: 4, value: 1. },
+            Point { beat: 6, value: 0. },
+            Point { beat: 8, value: 1. },
+        ];
+        s
+    };
+    let full = snapshot().bounce(tmp.path(), true, |_| {}).unwrap();
+    let crop = snapshot()
+        .bounce_cycles_to(tmp.path().join("crop"), 1..2, true, |_| {})
+        .unwrap();
+    let frame = |beat| score.frame(Time::new(beat, 4), 48000);
+    let (start, end) = (frame(4), frame(8));
+    let mut live = Renderer::new(
+        samples::prepare(score.clone(), None, false).unwrap(),
+        48000,
+        &snapshot().mix,
+        0.8,
+    );
+    let mix = wav(&full, "mix.wav", frame(12));
+    for pair in mix.chunks_exact(2) {
+        assert_eq!(pair, live.render());
+    }
+    for file in ["mix.wav", "01-B.wav", "02-A.wav"] {
+        let all = wav(&full, file, frame(12));
+        let selected = wav(&crop, file, end - start);
+        assert_eq!(selected, all[2 * start as usize..2 * end as usize]);
+        if file == "02-A.wav" {
+            let mid = 2 * (frame(6) - start) as usize;
+            assert_eq!(selected[mid..mid + 2], [0., 0.]);
+            assert!(
+                selected[..1000]
+                    .chunks_exact(2)
+                    .any(|s| s[0].abs() > 0.01 && s[1].abs() < 0.001)
+            );
+            assert!(
+                selected[selected.len() - 1000..]
+                    .chunks_exact(2)
+                    .any(|s| s[1].abs() > 0.01 && s[0].abs() < 0.001)
+            );
         }
     }
 }

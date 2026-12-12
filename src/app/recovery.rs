@@ -290,7 +290,12 @@ mod tests {
             name: "Break".into(),
             cycles: 4..8,
         });
-        doc.mix.entry("Lead".into()).or_default().solo = true;
+        let lead = doc.mix.entry("Lead".into()).or_default();
+        lead.solo = true;
+        lead.gain_curve.push(tidebox::engine::Point {
+            beat: 5,
+            value: 0.25,
+        });
         let origin = Some(base.path().join("original.tide"));
         for path in [origin.clone(), None] {
             let mut r = Recovery::open(base.path()).unwrap();

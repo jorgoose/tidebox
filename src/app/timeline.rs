@@ -3,7 +3,7 @@ use egui::{Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
 use tidebox::{Track, pattern::Time};
 const GUTTER: f32 = 128.;
 const RULER: f32 = 28.;
-const LANE: f32 = 32.;
+pub(super) const LANE: f32 = 32.;
 const REGION: f32 = 28.;
 fn val(x: Time) -> f32 {
     *x.numer() as f32 / *x.denom() as f32
@@ -100,10 +100,13 @@ impl Studio {
             ui.weak("Play a valid score to see tracks");
             return;
         }
-        let width = ((ui.available_width() - GUTTER) / cycles as f32).max(72.) * self.zoom;
+        // Keep scrollbars out of the hit area for automation endpoints.
+        ui.spacing_mut().scroll.floating = false;
         let mut seek = None;
         let mut select = None;
         let mut recall = None;
+        let mut toggle = None;
+        let mut edited = None;
         let region_height = REGION * self.region_lanes.len() as f32;
         let solo = self.any_solo();
         let mut area = egui::ScrollArea::both()
@@ -113,10 +116,11 @@ impl Studio {
             area = area.horizontal_scroll_offset(0.);
         }
         area.show_viewport(ui, |ui, visible| {
+            let width = ((visible.width() - GUTTER) / cycles as f32).max(72.) * self.zoom;
             let (r, canvas) = ui.allocate_exact_size(
                 vec2(
                     GUTTER + width * cycles as f32,
-                    RULER + region_height + LANE * self.score.tracks.len() as f32,
+                    RULER + region_height + self.automation.offsets[self.score.tracks.len()],
                 ),
                 Sense::hover(),
             );
@@ -162,8 +166,9 @@ impl Studio {
             }
             let left = ((body.left() - x) / width).max(0.);
             let right = ((body.right() - x) / width).min(cycles as f32);
-            let first = ((body.top() - y) / LANE) as usize;
-            let last = (((body.bottom() - y) / LANE).ceil() as usize).min(self.score.tracks.len());
+            let offsets = &self.automation.offsets;
+            let first = offsets[1..].partition_point(|&v| y + v <= body.top());
+            let last = offsets[..self.score.tracks.len()].partition_point(|&v| y + v < body.bottom());
             let paint = ui.painter().with_clip_rect(body);
             let header = ui.painter().with_clip_rect(head);
             let gutter = ui.painter().with_clip_rect(labels);
@@ -272,19 +277,19 @@ impl Studio {
                     .iter()
                     .position(|t| Some(&t.name) == self.selected_track.as_ref())
             {
-                let top = y + i as f32 * LANE;
+                let top = y + offsets[i];
                 ui.scroll_to_rect(
                     Rect::from_min_max(
                         pos2(body.center().x, top - RULER),
-                        pos2(body.center().x, top + LANE),
+                        pos2(body.center().x, (y + offsets[i + 1]).min(top + body.height())),
                     ),
                     None,
                 );
             }
             for i in first..last {
                 let tr = &self.score.tracks[i];
-                let top = y + i as f32 * LANE;
-                let f = self.doc.mix[&tr.name];
+                let top = y + self.automation.offsets[i];
+                let f = &self.doc.mix[&tr.name];
                 let tint = accent(i);
                 let ink = if f.mute || solo && !f.solo {
                     tint.gamma_multiply(0.35)
@@ -350,6 +355,20 @@ impl Studio {
                     }
                 }
             }
+            let grid = automation::Grid { x, step: width / 4., beats: cycles * 4, body, labels };
+            for i in first..last {
+                if !self.automation.open(i) {
+                    continue;
+                }
+                let top = y + self.automation.offsets[i] + LANE;
+                let fader = self.doc.mix.get_mut(&self.score.tracks[i].name).unwrap();
+                if self.automation.draw(ui, &grid, i, top, fader) {
+                    edited = Some(i);
+                }
+                if ui.rect_contains_pointer(Rect::from_min_max(pos2(body.left(), top), pos2(body.right().min(end), y + self.automation.offsets[i + 1])).intersect(body)) {
+                    self.hint = Some("Click to add · Drag to move · Right-click to remove · Shift snaps to cycles");
+                }
+            }
             header.rect_filled(head, 0., RAIL);
             let mut step = 1;
             while width * (step as f32) < 40. {
@@ -388,8 +407,8 @@ impl Studio {
             );
             for i in first..last {
                 let tr = &self.score.tracks[i];
-                let top = y + i as f32 * LANE;
-                let f = self.doc.mix[&tr.name];
+                let top = y + self.automation.offsets[i];
+                let f = &self.doc.mix[&tr.name];
                 let state = if f.mute {
                     "M"
                 } else if solo && !f.solo {
@@ -401,8 +420,28 @@ impl Studio {
                 };
                 let tint = accent(i);
                 let selected = self.selected_track.as_ref() == Some(&tr.name);
-                let label = Rect::from_min_size(pos2(labels.left(), top), vec2(GUTTER, LANE - 1.));
+                let mut label = Rect::from_min_size(pos2(labels.left(), top), vec2(GUTTER, LANE - 1.));
+                if !labels.intersects(label) {
+                    continue;
+                }
                 gutter.rect_filled(label, 0., if selected { CONTROL } else { PANEL });
+                let expanded = self.automation.open(i);
+                let has_points = !f.gain_curve.is_empty() || !f.pan_curve.is_empty();
+                let slot = Rect::from_center_size(label.right_center() - vec2(22., 0.), vec2(38., 22.));
+                let mut cell = ui.new_child(egui::UiBuilder::new().id_salt(("auto", i)).max_rect(slot));
+                cell.shrink_clip_rect(labels);
+                cell.spacing_mut().interact_size.y = 22.;
+                cell.spacing_mut().button_padding = vec2(3., 1.);
+                let text = egui::RichText::new("Auto").size(12.).color(if expanded { BG } else if has_points { tint } else { MUTED });
+                let button = egui::Button::new(text).fill(if expanded { tint } else { WELL });
+                let response = cell.add_sized(slot.size(), button).on_hover_text("Show or hide gain and pan automation");
+                if response.hovered() || response.has_focus() {
+                    self.hint = Some("Show or hide gain and pan automation");
+                }
+                if response.clicked() {
+                    toggle = Some(i);
+                }
+                label.set_right(slot.left());
                 gutter.rect_filled(
                     Rect::from_min_size(label.min, vec2(3., LANE - 1.)),
                     0.,
@@ -493,6 +532,20 @@ impl Studio {
                 Stroke::NONE,
             ));
         });
+        if let Some(i) = toggle {
+            self.automation.toggle(&self.score.tracks, i);
+            if self.automation.open(i) {
+                self.select_track(i, false);
+                self.reveal_lane = true;
+            }
+        }
+        if let Some(i) = edited {
+            self.project_changed();
+            let name = &self.score.tracks[i].name;
+            for (_, controls) in self.live.iter().chain(self.queued.iter()) {
+                controls.update_automation(&self.doc.mix, Some(name));
+            }
+        }
         if let Some(i) = recall {
             self.recall_region(i);
         }
