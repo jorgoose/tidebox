@@ -4,6 +4,7 @@ use tidebox::{Track, pattern::Time};
 const GUTTER: f32 = 128.;
 const RULER: f32 = 28.;
 const LANE: f32 = 32.;
+const REGION: f32 = 28.;
 fn val(x: Time) -> f32 {
     *x.numer() as f32 / *x.denom() as f32
 }
@@ -38,13 +39,15 @@ impl Studio {
         let cycles = self.score.cycles as usize;
         let mut rewind = false;
         ui.horizontal(|ui| {
+            let compact = ui.available_width() < 900.;
             ui.heading("Arrangement");
-            let unit = if cycles == 1 { "cycle" } else { "cycles" };
-            ui.weak(format!(
-                "{cycles} {unit}  ·  {:.1} s",
-                cycles as f64 * 240. / self.score.bpm
-            ));
-            ui.add_space(12.);
+            if !compact {
+                let unit = if cycles == 1 { "cycle" } else { "cycles" };
+                ui.weak(format!(
+                    "{cycles} {unit}  ·  {:.1} s",
+                    cycles as f64 * 240. / self.score.bpm
+                ));
+            }
             let zoom_label = ui.weak("Zoom");
             ui.spacing_mut().slider_width = 92.;
             let zoom = ui
@@ -55,7 +58,10 @@ impl Studio {
                 )
                 .labelled_by(zoom_label.id);
             self.hint(&zoom, "Zoom the cycle grid · 0.25× to 4×");
-            if ui.button("Return to start").clicked() {
+            if ui
+                .button(if compact { "Rewind" } else { "Return to start" })
+                .clicked()
+            {
                 self.loop_enabled = false;
                 self.publish_loop();
                 rewind = true;
@@ -63,13 +69,9 @@ impl Studio {
                     self.audition(ui.ctx(), 0);
                 }
             }
-            ui.add_space(12.);
             let range = self.selection.as_ref().map_or_else(
                 || egui::RichText::new("Drag ruler to select").color(MUTED),
-                |r| {
-                    egui::RichText::new(format!("Cycles {:02}–{:02}", r.start + 1, r.end))
-                        .color(TEAL)
-                },
+                |r| egui::RichText::new(regions::cycle_label(r)).color(TEAL),
             );
             ui.add_sized([128., 28.], egui::Label::new(range))
                 .on_hover_text("Drag the ruler to select cycles");
@@ -81,6 +83,14 @@ impl Studio {
                     self.clear_loop();
                 }
             });
+            let regions = ui.button("Regions");
+            self.hint(
+                &regions,
+                "Name the selection or recall and edit saved regions",
+            );
+            if regions.clicked() {
+                self.region_dialog = Some(regions::Editor::default());
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.expand_button(ui, Workspace::Arrangement)
             });
@@ -93,6 +103,8 @@ impl Studio {
         let width = ((ui.available_width() - GUTTER) / cycles as f32).max(72.) * self.zoom;
         let mut seek = None;
         let mut select = None;
+        let mut recall = None;
+        let region_height = REGION * self.region_lanes.len() as f32;
         let solo = self.any_solo();
         let mut area = egui::ScrollArea::both()
             .id_salt("arr")
@@ -104,7 +116,7 @@ impl Studio {
             let (r, canvas) = ui.allocate_exact_size(
                 vec2(
                     GUTTER + width * cycles as f32,
-                    RULER + LANE * self.score.tracks.len() as f32,
+                    RULER + region_height + LANE * self.score.tracks.len() as f32,
                 ),
                 Sense::hover(),
             );
@@ -113,7 +125,8 @@ impl Studio {
             let head = Rect::from_min_max(pos2(body.left(), viewport.top()), body.right_top());
             let labels = Rect::from_min_max(pos2(viewport.left(), body.top()), body.left_bottom());
             let x = r.left() + GUTTER;
-            let y = r.top() + RULER;
+            let region_top = r.top() + RULER;
+            let y = region_top + region_height;
             let end = x + width * cycles as f32;
             let mut hit = head;
             hit.set_right(end.min(head.right()));
@@ -171,6 +184,82 @@ impl Studio {
                     for j in 1..4 {
                         let beat = xx + width * j as f32 / 4.;
                         paint.vline(beat, body.y_range(), Stroke::new(1., RAIL));
+                    }
+                }
+            }
+            if let Some(i) = self.reveal_region.take()
+                && let Some(row) = self.region_lanes.iter().position(|lane| lane.contains(&i))
+            {
+                let start = x + self.doc.regions[i].cycles.start as f32 * width;
+                let top = region_top + row as f32 * REGION;
+                ui.scroll_to_rect(
+                    Rect::from_min_max(
+                        pos2(start - GUTTER, top - RULER),
+                        pos2(start + width.min(body.width()), top + REGION),
+                    ),
+                    None,
+                );
+            }
+            for (row, lane) in self.region_lanes.iter().enumerate() {
+                let top = region_top + row as f32 * REGION;
+                if top >= body.bottom() {
+                    break;
+                }
+                if top + REGION <= body.top() {
+                    continue;
+                }
+                let label = Rect::from_min_size(pos2(labels.left(), top), vec2(GUTTER, REGION));
+                gutter.rect_filled(label, 0., WELL);
+                gutter.text(
+                    label.left_center() + vec2(8., 0.),
+                    Align2::LEFT_CENTER,
+                    "Regions",
+                    FontId::proportional(13.),
+                    MUTED,
+                );
+                let from = lane.partition_point(|&i| self.doc.regions[i].cycles.end as f32 <= left);
+                for &i in &lane[from..] {
+                    let region = &self.doc.regions[i];
+                    if region.cycles.start as f32 >= right {
+                        break;
+                    }
+                    let marker = Rect::from_min_size(
+                        pos2(x + width * region.cycles.start as f32, top),
+                        vec2(width * region.cycles.len() as f32, REGION),
+                    )
+                    .shrink2(vec2(1., 2.))
+                    .intersect(body);
+                    if !marker.is_positive() {
+                        continue;
+                    }
+                    let color = accent(i);
+                    let active = self.selection.as_ref() == Some(&region.cycles);
+                    let mut cell = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("region", i))
+                            .max_rect(marker),
+                    );
+                    cell.shrink_clip_rect(marker);
+                    cell.spacing_mut().interact_size.y = marker.height();
+                    cell.spacing_mut().button_padding = vec2(3., 0.);
+                    let button = egui::Button::new(egui::RichText::new(&region.name).color(color))
+                        .fill(color.gamma_multiply(if active { 0.25 } else { 0.13 }))
+                        .stroke(if active {
+                            Stroke::new(1., color)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .truncate();
+                    let response = cell
+                        .add_sized(marker.size(), button)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_ui(|ui| {
+                            ui.strong(&region.name);
+                            ui.label(regions::cycle_label(&region.cycles));
+                            ui.weak("Click to select for Loop or Export");
+                        });
+                    if response.clicked() {
+                        recall = Some(i);
                     }
                 }
             }
@@ -404,6 +493,9 @@ impl Studio {
                 Stroke::NONE,
             ));
         });
+        if let Some(i) = recall {
+            self.recall_region(i);
+        }
         if let Some(i) = select {
             self.select_track(i, false);
         }

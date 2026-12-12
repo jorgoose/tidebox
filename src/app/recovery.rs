@@ -286,6 +286,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut doc = Project::new("track(\"unfinished");
         doc.master = 0.31;
+        doc.regions.push(tidebox::project::Region {
+            name: "Break".into(),
+            cycles: 4..8,
+        });
         doc.mix.entry("Lead".into()).or_default().solo = true;
         let origin = Some(base.path().join("original.tide"));
         for path in [origin.clone(), None] {

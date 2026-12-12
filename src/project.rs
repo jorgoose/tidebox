@@ -1,6 +1,21 @@
 use crate::engine::Mix;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{collections::HashSet, fs, ops::Range, path::Path};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Region {
+    pub name: String,
+    /// Zero-based, half-open ruler coordinates, independent of the current draft.
+    pub cycles: Range<usize>,
+}
+
+impl Region {
+    pub fn valid_name(name: &str) -> bool {
+        !name.is_empty() && name.trim() == name && !name.contains(char::is_control)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -8,6 +23,8 @@ pub struct Project {
     pub source: String,
     pub mix: Mix,
     pub master: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<Region>,
 }
 impl Project {
     pub fn new(source: &str) -> Self {
@@ -16,6 +33,7 @@ impl Project {
             source: source.into(),
             mix: Mix::new(),
             master: 0.8,
+            regions: Vec::new(),
         }
     }
     fn validate(&self) -> Result<(), String> {
@@ -29,6 +47,16 @@ impl Project {
                 .any(|(name, f)| name.trim().is_empty() || !(0.0..=2.).contains(&f.gain))
         {
             return Err("Invalid name or fader outside 0..2".into());
+        }
+        // A draft can be unfinished or shorter than its saved regions.
+        let mut names = HashSet::new();
+        for region in &self.regions {
+            if !Region::valid_name(&region.name) || !names.insert(&region.name) {
+                return Err("Region names must be nonempty, single-line and unique".into());
+            }
+            if region.cycles.is_empty() || region.cycles.end > 1024 {
+                return Err("Region outside cycles 1–1024".into());
+            }
         }
         Ok(())
     }
@@ -51,6 +79,29 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn regions_round_trip_in_legacy_and_unfinished_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("project.tide");
+        fs::write(&path, r#"{"version":1,"source":"","mix":{},"master":0.8}"#).unwrap();
+        let mut doc = Project::open(&path).unwrap();
+        assert!(doc.regions.is_empty());
+        doc.regions.push(Region {
+            name: "Outro".into(),
+            cycles: 1023..1024,
+        });
+        doc.save(&path).unwrap();
+        assert_eq!(Project::open(&path).unwrap(), doc);
+        for (name, cycles) in [(" ", 0..1), ("Outro", 1..2), ("A", 3..3), ("B", 4..1025)] {
+            doc.regions.push(Region {
+                name: name.into(),
+                cycles,
+            });
+            assert!(doc.save(&path).is_err());
+            doc.regions.pop();
+        }
+        assert_eq!(Project::open(&path).unwrap(), doc);
+    }
     #[test]
     fn draft() {
         let tmp = tempfile::tempdir().unwrap();

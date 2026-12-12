@@ -9,6 +9,7 @@ mod theme;
 mod transport;
 use theme::*;
 mod mixer;
+mod regions;
 mod timeline;
 mod view;
 use eframe::egui::{self, Color32, Key, Modifiers, Panel, Ui, ViewportCommand};
@@ -94,6 +95,9 @@ pub struct Studio {
     reveal_mix: bool,
     reveal_lane: bool,
     lane_ends: Vec<Vec<f32>>,
+    region_lanes: Vec<Vec<usize>>,
+    region_dialog: Option<regions::Editor>,
+    reveal_region: Option<usize>,
     meters: Vec<mixer::Meter>,
     meter_time: Instant,
     path: Option<PathBuf>,
@@ -180,13 +184,7 @@ impl ExportPreview {
                 ui.radio_value(&mut self.selected_only, true, "Selected cycles");
             });
             if let Some(range) = &self.selection {
-                let start = range.start + 1;
-                let end = range.end;
-                ui.strong(if start == end {
-                    format!("Cycle {start:02}")
-                } else {
-                    format!("Cycles {start:02}–{end:02}")
-                });
+                ui.strong(regions::cycle_label(range));
             }
         });
 
@@ -237,6 +235,9 @@ impl Studio {
             reveal_mix: false,
             reveal_lane: false,
             lane_ends: Vec::new(),
+            region_lanes: Vec::new(),
+            region_dialog: None,
+            reveal_region: None,
             meters: Vec::new(),
             meter_time: Instant::now(),
             score,
@@ -334,6 +335,7 @@ impl Studio {
     }
     fn score_installed(&mut self) {
         self.lane_ends = self.score.tracks.iter().map(timeline::end_index).collect();
+        self.layout_regions();
         self.meters.clear();
         self.meters
             .resize(self.score.tracks.len() + 1, mixer::Meter::default());
@@ -408,6 +410,7 @@ impl Studio {
     }
     fn modal_open(&self) -> bool {
         self.help
+            || self.region_dialog.is_some()
             || self.confirm.is_some()
             || self.browser.is_some()
             || self.preview.is_some()
@@ -553,7 +556,9 @@ impl Studio {
         self.check_due = None;
         let ctx = ctx.clone();
         let tx = self.tx.clone();
-        let doc = self.doc.clone();
+        let source = self.doc.source.clone();
+        let mix = self.doc.mix.clone();
+        let master = self.doc.master;
         let root = self.root.clone();
         let g = self.generation;
         let rev = self.draft;
@@ -564,7 +569,7 @@ impl Studio {
             self.preview_pending = true;
         }
         std::thread::spawn(move || {
-            let score = compile(&doc.source).map(Arc::new);
+            let score = compile(&source).map(Arc::new);
             let reply = match job {
                 Job::Play(rate, cycle) => Reply::Ready(
                     g,
@@ -575,12 +580,11 @@ impl Studio {
                         })
                         .map(|p| {
                             let start = cycle.min(p.score.cycles as usize - 1);
-                            let mut renderer =
-                                Box::new(Renderer::new(p, rate, &doc.mix, doc.master));
+                            let mut renderer = Box::new(Renderer::new(p, rate, &mix, master));
                             if start != 0 {
                                 renderer.seek_cycle(start as u64);
                             }
-                            (renderer, doc.source)
+                            (renderer, source)
                         }),
                 ),
                 Job::Preview => Reply::Preview(
@@ -589,8 +593,8 @@ impl Studio {
                         snapshot: Snapshot {
                             score,
                             root,
-                            mix: doc.mix,
-                            master: doc.master,
+                            mix,
+                            master,
                             name,
                         },
                         selection,
@@ -771,6 +775,7 @@ impl Studio {
         self.error = None;
         self.close_browser();
         self.preview = None;
+        self.region_dialog = None;
         self.zoom = 1.;
         self.clear_loop();
         self.diagnostic = None;
@@ -846,6 +851,10 @@ impl Studio {
             self.recovery_dialog(ctx);
             return;
         }
+        if self.region_dialog.is_some() {
+            self.show_regions(ctx);
+            return;
+        }
         if let Some(preview) = &mut self.preview {
             let mut render = None;
             let mut cancel = false;
@@ -913,7 +922,7 @@ impl Studio {
                 ui.heading("Save changes?");
                 ui.add(egui::Label::new(self.name()).truncate())
                     .on_hover_text(self.name());
-                ui.weak("Discard loses unsaved score and mixer changes.");
+                ui.weak("Discard loses unsaved score, mixer and region changes.");
                 footer(ui, |ui| {
                     if ui.add(primary("Save")).clicked() {
                         self.confirm = None;
@@ -998,7 +1007,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                         }
                     });
                     ui.separator();
-                    ui.label("Ruler: click to audition, drag to select cycles, then Loop. Clear releases the loop.");
+                    ui.label("Ruler: click to audition, drag to select cycles. Save ranges with Regions. Click a marker to select it for Loop or Export.");
                     ui.label("In File, Restore last played source replaces the draft. Undo to reverse.");
                 }
                 }
@@ -1033,6 +1042,8 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                 self.editor_state.focus = self.workspace.editor();
             } else if self.preview.is_some() {
                 self.preview = None;
+            } else if self.region_dialog.is_some() {
+                self.region_dialog = None;
             } else if self.help {
                 self.help = false;
                 self.editor_state.focus = true;
@@ -1062,6 +1073,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
             } else {
                 self.close_browser();
                 self.preview = None;
+                self.region_dialog = None;
                 self.help = false;
                 self.replace(Replace::Close, &ctx);
                 if self.closing {
@@ -1289,6 +1301,7 @@ mod tests {
         assert!(!h.state().modal_open());
         assert_eq!(h.state().selection, Some(0..1));
         send_preview(h.state_mut(), Some(0..1));
+        h.state_mut().clear_loop();
         h.run();
         h.get_by_label("Cycle 01");
         h.get_by_label(FULL);

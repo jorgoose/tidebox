@@ -16,9 +16,13 @@ Tidebox starts stopped. **Ctrl+Enter** plays the draft, then applies changes on 
 
 Click a cycle on the ruler to start or jump. Drag across cycles in either direction, then choose **Loop**. Stop retains the range; **Clear** removes it. **Return to start** leaves the loop and rewinds without stopping playback. Hover over a note to see its pitch. View, loop and sample root are session settings.
 
+Drag across the ruler, open **Regions**, enter a name and choose **Add region**. **Ctrl+S** saves named regions in the project. Click a colored marker above the tracks or a name in **Regions** to recall its cycles without starting playback. An active loop follows the selection. For a WAV, choose **Export → Selected cycles**. **Clear** leaves saved regions intact.
+
+Overlapping regions stack in separate rows. **Regions → Edit** lets you rename a region, replace its cycles with the current selection or remove it. Shortening the arrangement keeps out-of-range regions in the list until you edit them or extend the arrangement again.
+
 **Edit** includes comment (**Ctrl+/**), duplicate (**Ctrl+D**), move lines (**Alt+Up/Down**), Find/Replace (**Ctrl+F/H**) and font size (**Ctrl++/−/0**). **F3** and **Shift+F3** step through matches. Click a diagnostic to select the problem. The bottom rail distinguishes queued edits from audible code. **File → Restore last played source** brings back the last acknowledged submission, not later edits. Undo reverses the replacement.
 
-After an interruption, **Recover** opens the unsaved score and mix as a stopped, untitled copy. **Later** keeps the backup. **Discard** deletes only that backup. Recovery is not version history; save your projects separately.
+After an interruption, **Recover** opens the unsaved score, mix and regions as a stopped, untitled copy. **Later** keeps the backup. **Discard** deletes only that backup. Recovery is not version history; save your projects separately.
 
 ```rhai
 setcpm(24);
