@@ -12,7 +12,13 @@ cargo run --locked --release
 
 Tidebox starts stopped. **Ctrl+Enter** plays the draft, then applies changes on the next cycle without restarting unchanged held notes. **Ctrl+.** stops and rewinds, even in the Samples, export and unsaved-changes dialogs. **Ctrl+S** saves a `.tide` file, including unfinished code and mixer settings. Errors leave the last working performance alone. Try **Examples** or **Reference** in the editor. Start with your monitoring level low; meters flag peaks above full scale.
 
-Click a cycle on the arrangement ruler to start the draft there or jump within live playback. **Return to start** brings the first cycle back into view and rewinds without stopping playback. Hover over a note to see its pitch.
+**View** switches between Split, Score, Mix and Arrangement. Use **Expand** and **Restore** without interrupting playback. Select a mixer channel or lane, then **Alt+M** to mute or **Alt+S** to solo. Click a gain value to type it. Meters show the combined peak, with **OVER** held for one second above full scale.
+
+Click a cycle on the ruler to start or jump. Drag across cycles in either direction, then choose **Loop**. Stop retains the range; **Clear** removes it. **Return to start** leaves the loop and rewinds without stopping playback. Hover over a note to see its pitch. View, loop and sample root are session settings.
+
+**Edit** includes comment (**Ctrl+/**), duplicate (**Ctrl+D**), move lines (**Alt+Up/Down**), Find/Replace (**Ctrl+F/H**) and font size (**Ctrl++/−/0**). **F3** and **Shift+F3** step through matches. Click a diagnostic to select the problem. The bottom rail distinguishes queued edits from audible code. **File → Restore last played source** brings back the last acknowledged submission, not later edits. Undo reverses the replacement.
+
+After an interruption, **Recover** opens the unsaved score and mix as a stopped, untitled copy. **Later** keeps the backup. **Discard** deletes only that backup. Recovery is not version history; save your projects separately.
 
 ```rhai
 setcpm(24);
@@ -28,6 +34,12 @@ Four beats per cycle. Spaces divide time, `~` rests, brackets subdivide, commas 
 The first three examples only need the built-in instruments. For **Footprints**, open **Samples**. Choose a session-local folder containing `name/*.wav` in lexical order or a Dirt-Samples root with `strudel.json`. `s("bd:1")` chooses the second sample, wrapping by bank size. Local banks take precedence. For one-shots, `.begin(0.2).end(0.8).speed(-1)` reverses the middle slice; `.legato(1)` explicitly gates it.
 
 Alternatively, **Fetch used Dirt samples** downloads the pinned manifest and referenced WAV files to the user cache. No automatic downloading. Samples are not bundled, embedded in projects, or covered by Tidebox's licenses. Check rights at [Dirt-Samples](https://github.com/tidalcycles/Dirt-Samples/tree/c74fc80f8db8038f6a33648ffef5ac00a07ad402) before use or distribution.
+
+Use **Audition** to monitor a sample without playing the draft. **Insert** replaces the editor selection with its zero-based `s("bank:index")` expression. Escape cancels the preview and closes the browser.
+
+## Live takes
+
+**Record** chooses a new WAV file. When stopped it arms the next playback; while playing it starts a take immediately. **End take** saves without stopping playback. **Ctrl+.** stops both. Takes capture stereo float at the output device's rate, including live edits, loops and mixer moves, before hardware clipping and without browser previews. An empty take is cancelled. Use `TIDEBOX_PROFILE=1` to print callback timing and dropout counts on device teardown.
 
 ## Export
 

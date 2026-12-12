@@ -1,0 +1,348 @@
+use super::*;
+use egui::{Align2, Button, FontId, Label, Rect, RichText, Shape, Stroke, pos2, vec2};
+
+#[derive(Clone, Copy)]
+enum Notice {
+    Take,
+    Recovery,
+    Export,
+    Audio,
+    Xrun,
+}
+
+impl Studio {
+    pub(super) fn hint(&mut self, r: &egui::Response, text: &'static str) {
+        if r.hovered() || r.has_focus() {
+            self.hint = Some(text);
+        }
+    }
+    pub(super) fn top(&mut self, ui: &mut Ui) {
+        let bounds = ui.max_rect().shrink2(vec2(12., 0.));
+        let y = bounds.center().y;
+        let project = 212. + (bounds.width() - 1096.).max(0.) * 0.5;
+        let gap = (bounds.width() - project - 648.) / 3.;
+        let start = bounds.left() + project + gap;
+        let slot = |x, w, h| Rect::from_center_size(pos2(x + w / 2., y), vec2(w, h));
+        let left = bounds.left();
+        let p = ui.painter().clone();
+        for (i, h) in [9., 17., 12.].into_iter().enumerate() {
+            p.rect_filled(
+                Rect::from_center_size(pos2(left + 3. + i as f32 * 6., y - 13.), vec2(4., h)),
+                2.,
+                TEAL,
+            );
+        }
+        let name = format!("{}{}", if self.dirty { "* " } else { "" }, self.name());
+        ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(
+                    pos2(left + 26., y - 24.),
+                    vec2(project - 26., 22.),
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        )
+        .add(Label::new(RichText::new(&name).strong()).truncate())
+        .on_hover_ui(|ui| {
+            if let Some(path) = &self.path {
+                ui.label(path.display().to_string());
+            } else {
+                ui.label(&name);
+            }
+        });
+        let mut menus = ui.new_child(
+            egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(left, y), vec2(project, 28.))),
+        );
+        menus.spacing_mut().item_spacing.x = 4.;
+        menus.spacing_mut().interact_size.y = 26.;
+        self.menus(&mut menus);
+        let play = if self.retry {
+            "Retry"
+        } else if self.running {
+            "Apply"
+        } else {
+            "Play"
+        };
+        let r = ui.put(
+            slot(start, 84., 34.),
+            Button::new(RichText::new(play).strong().color(BG)).fill(TEAL),
+        );
+        let c = r.rect.left_center() + vec2(13., 0.);
+        p.add(Shape::convex_polygon(
+            vec![c + vec2(-4., -6.), c + vec2(5., 0.), c + vec2(-4., 6.)],
+            BG,
+            Stroke::NONE,
+        ));
+        self.hint(&r, "Ctrl+Enter  Play the draft or apply at the next cycle");
+        if r.clicked() {
+            self.play(ui.ctx());
+        }
+        let stop = ui.put(slot(start + 90., 74., 34.), Button::new("Stop"));
+        p.rect_filled(
+            Rect::from_center_size(stop.rect.left_center() + vec2(12., 0.), vec2(9., 9.)),
+            1.,
+            TEXT,
+        );
+        self.hint(&stop, "Ctrl+.  Stop playback, preview and recording");
+        if stop.clicked() {
+            self.stop();
+        }
+        let record = slot(start + 170., 100., 42.);
+        self.record_button(ui, record);
+        for rect in [r.rect, stop.rect, record] {
+            p.hline(
+                rect.left() + 4. ..=rect.right() - 4.,
+                rect.top() + 0.5,
+                Stroke::new(1., Color32::from_white_alpha(45)),
+            );
+        }
+        let clock = slot(start + 270. + gap, 198., 48.);
+        p.rect_filled(clock, 4., WELL);
+        let position = self.playhead();
+        for (x, title, value) in [
+            (clock.left() + 46., "BPM", format!("{:.1}", self.score.bpm)),
+            (
+                clock.right() - 54.,
+                "Cycle · beat",
+                format!(
+                    "{:04}.{}",
+                    position as usize + 1,
+                    1 + (position.fract() * 4.) as usize
+                ),
+            ),
+        ] {
+            p.text(
+                pos2(x, y - 12.),
+                Align2::CENTER_CENTER,
+                title,
+                FontId::proportional(12.),
+                MUTED,
+            );
+            p.text(
+                pos2(x, y + 7.),
+                Align2::CENTER_CENTER,
+                value,
+                FontId::monospace(20.),
+                if self.running { TEAL } else { TEXT },
+            );
+        }
+        p.vline(
+            clock.left() + 91.,
+            y - 15. ..=y + 15.,
+            Stroke::new(1., LINE),
+        );
+        if self.running {
+            let x = clock.right() - 94.;
+            p.hline(
+                x..=x + 80. * position.fract(),
+                y + 20.,
+                Stroke::new(2., TEAL),
+            );
+        }
+        if self.queued.is_some() {
+            p.vline(
+                clock.right() - 5.,
+                y - 16. ..=y + 16.,
+                Stroke::new(3., GOLD),
+            );
+        }
+        let samples = ui.put(
+            slot(bounds.right() - 180., 84., 34.),
+            Button::new("Samples"),
+        );
+        self.hint(&samples, "Browse, audition and insert samples");
+        if samples.clicked() {
+            self.refresh_browser();
+        }
+        let export = slot(bounds.right() - 88., 88., 34.);
+        if let Some(percent) = self.progress {
+            ui.put(
+                export,
+                Label::new(RichText::new(format!("Export {percent}%")).color(GOLD)),
+            );
+        } else {
+            let r = ui.put(export, Button::new("Export"));
+            self.hint(&r, "Render the entire draft offline, with optional stems");
+            if r.clicked() {
+                self.job(ui.ctx(), Job::Preview);
+            }
+        }
+    }
+    fn record_button(&mut self, ui: &mut Ui, rect: Rect) {
+        let state = self.recording();
+        let label = match state {
+            RecordingState::Idle => "Record".into(),
+            RecordingState::Armed => "End take\nArmed".into(),
+            RecordingState::Recording(n) => {
+                let s = n / self.audio.as_ref().unwrap().rate as u64;
+                format!("End take\nREC {:02}:{:02}", s / 60, s % 60)
+            }
+            RecordingState::Finishing => "End take\nFinishing".into(),
+        };
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        if state == RecordingState::Finishing {
+            child.disable();
+        }
+        let active = state != RecordingState::Idle;
+        let mut button = Button::new(RichText::new(label).color(if active { BG } else { TEXT }));
+        if active {
+            button = button.fill(RED);
+        }
+        let r = child.put(rect, button).on_hover_ui(|ui| {
+            if let (Some(path), Some(audio)) = (&self.take_path, &self.audio) {
+                ui.label(format!("{} · {} Hz stereo", path.display(), audio.rate));
+            } else {
+                ui.label("Record live stereo output to a new WAV");
+            }
+        });
+        ui.painter().circle_filled(
+            rect.left_center() + vec2(11., 0.),
+            5.,
+            if active { BG } else { RED },
+        );
+        self.hint(
+            &r,
+            if active {
+                "End the take without stopping playback"
+            } else {
+                "Capture live output to a new WAV · preview excluded"
+            },
+        );
+        if !r.clicked() {
+            return;
+        }
+        if active {
+            self.audio.as_mut().unwrap().end_recording();
+        } else if let Some(path) = rfd::FileDialog::new()
+            .add_filter("WAV", &["wav"])
+            .set_file_name(format!("{}-live.wav", self.name()))
+            .save_file()
+        {
+            self.take_status = None;
+            match self
+                .ensure_audio()
+                .and_then(|_| self.audio.as_mut().unwrap().start_recording(path.clone()))
+            {
+                Ok(()) => self.take_path = Some(path),
+                Err(e) => self.take_status = Some(Err(e)),
+            }
+        }
+    }
+    pub(super) fn feedback(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().interact_size.y = 24.;
+        ui.spacing_mut().button_padding.y = 2.;
+        if self.meters[0].over() {
+            ui.colored_label(RED, "OVER");
+        }
+        let status = self.revision_status();
+        ui.colored_label(
+            if self.requested.is_some() || (self.running && self.live_draft != Some(self.draft)) {
+                GOLD
+            } else if self.running {
+                TEAL
+            } else {
+                TEXT
+            },
+            status,
+        );
+        ui.separator();
+        let mut notices = Vec::new();
+        if let Some(e) = &self.error {
+            notices.push((Notice::Audio, RED, e.clone()));
+        }
+        if let Some(Err(e)) = &self.take_status {
+            notices.push((Notice::Take, RED, format!("Take: {e}")));
+        }
+        if let Some(e) = &self.recovery_error {
+            notices.push((Notice::Recovery, RED, format!("Recovery unavailable: {e}")));
+        }
+        if let Some(Err(e)) = &self.export_status {
+            notices.push((Notice::Export, RED, format!("Export: {e}")));
+        }
+        if self.warn_xrun {
+            notices.push((
+                Notice::Xrun,
+                GOLD,
+                format!("Audio dropouts: {} · check system load", self.xruns),
+            ));
+        }
+        if let Some(Ok(path)) = &self.take_status {
+            notices.push((
+                Notice::Take,
+                TEAL,
+                path.as_ref().map_or_else(
+                    || "Disarmed · no audio captured".into(),
+                    |p| format!("Saved take: {}", p.display()),
+                ),
+            ));
+        }
+        if let Some(Ok(path)) = &self.export_status {
+            notices.push((
+                Notice::Export,
+                TEAL,
+                format!("Exported: {}", path.display()),
+            ));
+        }
+        let mut dismiss = None;
+        if notices.len() > 1 {
+            ui.menu_button(format!("{} results", notices.len()), |ui| {
+                ui.set_max_width(460.);
+                for (kind, color, msg) in &notices {
+                    ui.colored_label(*color, msg);
+                    if ui.button("Dismiss").clicked() {
+                        dismiss = Some(*kind);
+                        ui.close();
+                    }
+                }
+            });
+        }
+        let show_error = !self.workspace.editor()
+            && self.diagnostic.is_some()
+            && notices.first().is_none_or(|(_, color, _)| *color != RED);
+        if !show_error
+            && let Some((kind, _, _)) = notices.first()
+            && ui.button("Dismiss").clicked()
+        {
+            dismiss = Some(*kind);
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            if show_error {
+                let d = self.diagnostic.as_ref().unwrap();
+                if ui
+                    .add(
+                        Label::new(RichText::new(&d.message).color(RED))
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(&d.message)
+                    .clicked()
+                {
+                    if d.span.is_none() {
+                        self.workspace = Workspace::Split;
+                    } else {
+                        self.jump_error(ui.ctx());
+                    }
+                }
+            } else if let Some((_, color, msg)) = notices.first() {
+                ui.add(Label::new(RichText::new(msg).color(*color)).truncate())
+                    .on_hover_text(msg);
+            } else {
+                let default = if !self.workspace.editor() && !self.message.is_empty() {
+                    &self.message
+                } else {
+                    "Ctrl+Enter  Play / Apply     Ctrl+.  Stop     Ctrl+S  Save"
+                };
+                ui.add(
+                    Label::new(RichText::new(self.hint.unwrap_or(default)).color(MUTED)).truncate(),
+                );
+            }
+        });
+        match dismiss {
+            Some(Notice::Xrun) => self.warn_xrun = false,
+            Some(Notice::Audio) => self.error = None,
+            Some(Notice::Recovery) => self.recovery_error = None,
+            Some(Notice::Take) => self.take_status = None,
+            Some(Notice::Export) => self.export_status = None,
+            None => (),
+        }
+    }
+}

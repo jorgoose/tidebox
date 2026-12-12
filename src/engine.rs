@@ -330,6 +330,43 @@ impl Voice {
         Some(pair)
     }
 }
+pub struct PreviewVoice {
+    voice: Voice,
+    samples: Vec<Sample>,
+    frame: u64,
+    master: f32,
+}
+impl PreviewVoice {
+    pub fn new(prepared: Prepared, rate: u32, master: f32) -> Result<Self, String> {
+        let event = prepared
+            .score
+            .tracks
+            .first()
+            .and_then(|t| t.events.first())
+            .ok_or("No preview hit")?;
+        let sample = prepared.samples.first().ok_or("No preview sample")?;
+        let hit = Hit::new(
+            event,
+            0,
+            prepared.score.frame(event.end, rate),
+            0,
+            rate,
+            Some((0, sample)),
+        );
+        Ok(Self {
+            voice: Voice::new(hit, 0),
+            samples: prepared.samples,
+            frame: 0,
+            master,
+        })
+    }
+    pub(crate) fn tick(&mut self) -> Option<Stereo> {
+        let pair = self.voice.tick(self.frame, &self.samples)?;
+        self.frame += 1;
+        Some(pair.map(|v| v * self.master))
+    }
+}
+
 pub struct Renderer {
     pub controls: Arc<Controls>,
     pub rate: u32,
@@ -337,6 +374,8 @@ pub struct Renderer {
     pub cycle: usize,
     pub parts: Vec<Stereo>,
     edges: Vec<u64>,
+    region: Option<std::ops::Range<usize>>,
+    bounds: std::ops::Range<u64>,
     samples: Vec<Sample>,
     hits: Vec<Hit>,
     held: Vec<Vec<usize>>,
@@ -416,6 +455,8 @@ impl Renderer {
             position: 0,
             cycle: 0,
             parts: vec![[0.; 2]; lanes],
+            region: None,
+            bounds: 0..*edges.last().unwrap(),
             edges,
             samples,
             hits,
@@ -432,11 +473,31 @@ impl Renderer {
     pub fn boundary(&self) -> bool {
         self.position == self.edges[self.cycle]
     }
+    pub(crate) fn looping(&self) -> bool {
+        self.region.is_some()
+    }
+    pub(crate) fn set_loop(&mut self, range: Option<std::ops::Range<usize>>) {
+        self.region = range.filter(|r| !r.is_empty() && r.end < self.edges.len());
+        self.bounds = self
+            .region
+            .as_ref()
+            .map_or(0..self.frames(), |r| self.edges[r.start]..self.edges[r.end]);
+        if let Some(r) = &self.region
+            && !r.contains(&self.cycle)
+        {
+            self.seek_cycle(r.start as u64);
+        }
+    }
     pub fn seek_cycle(&mut self, ordinal: u64) {
         self.start_cycle(ordinal, None)
     }
     pub(crate) fn start_cycle(&mut self, ordinal: u64, previous: Option<&Self>) {
         self.cycle = (ordinal % (self.edges.len() - 1) as u64) as usize;
+        if let Some(r) = &self.region
+            && !r.contains(&self.cycle)
+        {
+            self.cycle = r.start;
+        }
         self.position = self.edges[self.cycle];
         self.cursor = self.hits.partition_point(|h| h.frame < self.position);
         self.voices.clear();
@@ -486,7 +547,9 @@ impl Renderer {
                 false
             }
         });
-        let edge = (frame.min(self.frames() - 1 - frame) as f32 / self.fade as f32).min(1.);
+        let edge = ((frame - self.bounds.start).min(self.bounds.end - 1 - frame) as f32
+            / self.fade as f32)
+            .min(1.);
         let mut sum = [0.; 2];
         for (i, part) in self.parts.iter_mut().enumerate() {
             let level = &self.controls.lanes[i];
@@ -501,8 +564,8 @@ impl Renderer {
         self.position += 1;
         if self.position == self.edges[self.cycle + 1] {
             self.cycle += 1;
-            if self.position == self.frames() {
-                self.seek_cycle(0)
+            if self.position == self.bounds.end {
+                self.seek_cycle(self.region.as_ref().map_or(0, |r| r.start as u64))
             }
         }
         sum

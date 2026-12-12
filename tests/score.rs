@@ -51,7 +51,8 @@ fn transformed_arrangement_length() {
     let short = compile(&format!("length(4);{entry}")).unwrap();
     assert!(short.tracks[0].events.is_empty());
     let too_long = r#"track("T",arrange([512,silence()],[1,note("c4")]).slow(2));"#;
-    assert!(compile(too_long).unwrap_err().contains("1024"));
+    let err = compile(too_long).unwrap_err();
+    assert!(err.message.contains("1024") && err.span.is_none());
     assert_eq!(compile(&format!("length(2);{too_long}")).unwrap().cycles, 2);
     let fast = compile(r#"track("T",arrange([2,silence()],[1,note("c4")]).fast(2));"#).unwrap();
     assert_eq!(fast.cycles, 2);
@@ -90,7 +91,37 @@ fn errors() {
         assert!(compile(src).is_err())
     }
     let msg = compile("\ntrack(\"T\",note(\"bad\"));").unwrap_err();
-    assert!(msg.contains("offset") && msg.contains("line 2"), "{msg}");
+    assert!(
+        msg.message.contains("offset") && msg.message.contains("line 2"),
+        "{msg}"
+    );
+    assert_eq!(msg.span, Some(17..20));
+}
+
+#[test]
+fn diagnostic_characters() {
+    for (src, want) in [
+        (
+            "// λ\nsetcpm(30); track(\"Lé\",note(\"c4 d4 e?4 g4\"));",
+            "e?4",
+        ),
+        ("if false { note(\"e?4\"); } note(\"e?4\");", "e?4"),
+        ("track(\"L\",s(\"sine\").note(\"c4 e?4 g4\"));", "e?4"),
+        ("let p=\"e?4\";note(p);", "note"),
+        ("note(\"e\"+\"?4\");", "note"),
+        ("note(\"c4\\te?4\");", "e?4"),
+        ("note(\"c4 \\\"bad\\\" g4\");", "\\\"bad\\\""),
+        ("note(\"c4 \\\\bad g4\");", "\\\\bad"),
+        ("track(\"T\",", ""),
+    ] {
+        let err = compile(src).unwrap_err();
+        let start = src[..src.rfind(want).unwrap()].chars().count();
+        assert_eq!(
+            err.span,
+            Some(start..start + want.chars().count()),
+            "{src}: {err}"
+        );
+    }
 }
 
 #[test]

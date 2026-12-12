@@ -1,20 +1,56 @@
-use crate::engine::{Renderer, Stereo};
+use crate::engine::{PreviewVoice, Renderer, Stereo};
 use cpal::{
     FromSample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering::*},
 };
+mod recording;
+pub use recording::RecordingState;
 const CAPACITY: usize = 6;
+struct Audition {
+    number: u64,
+    voice: Box<PreviewVoice>,
+}
 struct Revision {
     number: u64,
     renderer: Box<Renderer>,
 }
 #[derive(Default)]
+struct Profile {
+    calls: AtomicU64,
+    total_ns: AtomicU64,
+    max_ns: AtomicU64,
+    over_budget: AtomicU64,
+    xruns: AtomicU64,
+}
+impl Profile {
+    fn block(&self, ns: u64, frames: usize, rate: u32) {
+        self.calls.fetch_add(1, Relaxed);
+        self.total_ns.fetch_add(ns, Relaxed);
+        self.max_ns.fetch_max(ns, Relaxed);
+        if ns > frames as u64 * 1_000_000_000 / u64::from(rate) {
+            self.over_budget.fetch_add(1, Relaxed);
+        }
+    }
+    fn report(&self, rate: u32) {
+        let calls = self.calls.load(Relaxed);
+        let total = self.total_ns.load(Relaxed);
+        eprintln!(
+            "Tidebox audio: rate={rate} calls={calls} total_ns={total} mean_ns={} max_ns={} over_budget={} xruns={}",
+            total / calls.max(1),
+            self.max_ns.load(Relaxed),
+            self.over_budget.load(Relaxed),
+            self.xruns.load(Relaxed)
+        );
+    }
+}
+#[derive(Default)]
 struct Clock {
+    profile: Profile,
     active: AtomicU64,
     wanted: AtomicU64,
     position: AtomicU64,
@@ -22,17 +58,29 @@ struct Clock {
     stop: AtomicBool,
     // Zero means no seek; cycle numbers here are one-based.
     seek: AtomicU64,
+    region: AtomicU64,
+    preview: AtomicU64,
 }
 struct Callback {
+    rate: u32,
+    profiling: bool,
+    tap: recording::Tap,
     clock: Arc<Clock>,
     ready: Consumer<Revision>,
     retired: Producer<Revision>,
+    previews: Consumer<Audition>,
+    finished: Producer<Audition>,
+    monitor: Option<Audition>,
     current: Option<Revision>,
     pending: Option<Revision>,
     tail: Option<Revision>,
     ordinal: u64,
+    region: u64,
     fade: u32,
     left: u32,
+}
+fn unpack(region: u64) -> Option<std::ops::Range<usize>> {
+    (region != 0).then_some((region >> 32) as usize..region as u32 as usize)
 }
 impl Callback {
     // Every submitted box has a reserved slot in the return ring. Nothing
@@ -43,6 +91,19 @@ impl Callback {
         }
     }
     fn begin(&mut self) {
+        while let Ok(next) = self.previews.pop() {
+            if let Some(old) = self.monitor.replace(next) {
+                self.return_preview(old);
+            }
+        }
+        if self
+            .monitor
+            .as_ref()
+            .is_some_and(|p| p.number != self.clock.preview.load(Acquire))
+        {
+            let old = self.monitor.take().unwrap();
+            self.return_preview(old);
+        }
         if self.clock.stop.swap(false, AcqRel) {
             for r in [self.current.take(), self.tail.take(), self.pending.take()]
                 .into_iter()
@@ -54,11 +115,25 @@ impl Callback {
             self.clock.position.store(0, Relaxed);
             self.clock.active.store(0, Release)
         }
+        let region = self.clock.region.load(Acquire);
+        if self.region != region {
+            self.region = region;
+            if let Some(r) = &mut self.current {
+                let old = r.renderer.position;
+                r.renderer.set_loop(unpack(region));
+                self.ordinal = r.renderer.cycle as u64;
+                if old != r.renderer.position
+                    && let Some(tail) = self.tail.take()
+                {
+                    self.retire(tail);
+                }
+            }
+        }
         if let Some(cycle) = self.clock.seek.swap(0, AcqRel).checked_sub(1)
             && let Some(current) = &mut self.current
         {
             current.renderer.seek_cycle(cycle);
-            self.ordinal = cycle;
+            self.ordinal = current.renderer.cycle as u64;
             if let Some(tail) = self.tail.take() {
                 self.retire(tail);
             }
@@ -81,10 +156,15 @@ impl Callback {
         if self.pending.is_some() && self.current.as_ref().is_none_or(|r| r.renderer.boundary()) {
             let mut next = self.pending.take().unwrap();
             if next.number == self.clock.wanted.load(Acquire) {
+                next.renderer.set_loop(unpack(self.region));
                 if let Some(old) = &self.current {
                     next.renderer.start_cycle(self.ordinal, Some(&old.renderer));
-                } else {
+                }
+                if self.current.is_none() || next.renderer.looping() {
                     self.ordinal = next.renderer.cycle as u64;
+                }
+                if let Some(tail) = self.tail.take() {
+                    self.retire(tail);
                 }
                 self.tail = self.current.replace(next);
                 self.left = self.fade;
@@ -100,7 +180,11 @@ impl Callback {
         };
         let mut pair = active.renderer.render();
         if active.renderer.boundary() {
-            self.ordinal += 1
+            self.ordinal = if active.renderer.looping() {
+                active.renderer.cycle as u64
+            } else {
+                self.ordinal + 1
+            };
         }
         if let Some(old) = &mut self.tail {
             let prev = old.renderer.render();
@@ -116,10 +200,35 @@ impl Callback {
         }
         pair
     }
+    fn return_preview(&mut self, old: Audition) {
+        self.finished
+            .push(old)
+            .unwrap_or_else(|_| unreachable!("preview return slot"));
+    }
+    fn monitor(&mut self, mut pair: Stereo) -> Stereo {
+        if let Some(p) = &mut self.monitor {
+            if let Some([l, r]) = p.voice.tick() {
+                pair[0] += l;
+                pair[1] += r;
+            } else {
+                let old = self.monitor.take().unwrap();
+                let _ = self
+                    .clock
+                    .preview
+                    .compare_exchange(old.number, 0, AcqRel, Acquire);
+                self.return_preview(old);
+            }
+        }
+        pair
+    }
     fn fill<T: SizedSample + FromSample<f32>>(&mut self, buf: &mut [T], channels: usize) {
+        let started = self.profiling.then(std::time::Instant::now);
+        self.tap.begin();
         self.begin();
         for frame in buf.chunks_exact_mut(channels) {
-            let [l, r] = self.next();
+            let pair = self.next();
+            self.tap.frame(pair, self.current.is_some());
+            let [l, r] = self.monitor(pair);
             let convert = |x: f32| T::from_sample(x.clamp(-1., 1.));
             if channels == 1 {
                 frame[0] = convert((l + r) * 0.5)
@@ -129,44 +238,76 @@ impl Callback {
                 frame[2..].fill(T::EQUILIBRIUM)
             }
         }
+        self.tap.finish();
         self.clock.position.store(
             self.current.as_ref().map_or(0, |r| r.renderer.position),
             Release,
-        )
+        );
+        if let Some(started) = started {
+            self.clock.profile.block(
+                started.elapsed().as_nanos() as u64,
+                buf.len() / channels,
+                self.rate,
+            );
+        }
     }
 }
 pub struct Audio {
+    profiling: bool,
     _stream: Option<cpal::Stream>,
+    recorder: recording::Recorder,
     pub rate: u32,
     clock: Arc<Clock>,
     ready: Producer<Revision>,
     retired: Consumer<Revision>,
     outstanding: usize,
     latest: Option<Revision>,
+    previews: Producer<Audition>,
+    finished: Consumer<Audition>,
+    preview_slots: usize,
+    preview_id: u64,
+    next_preview: Option<Audition>,
 }
 impl Audio {
     fn pair(rate: u32) -> (Self, Callback) {
+        let (recorder, tap) = recording::pair(rate as usize * 2);
         let (tx, rx) = RingBuffer::new(CAPACITY);
         let (back, done) = RingBuffer::new(CAPACITY);
         let clock = Arc::<Clock>::default();
+        let (previews, requests) = RingBuffer::new(CAPACITY);
+        let (finished, returns) = RingBuffer::new(CAPACITY);
         (
             Self {
                 _stream: None,
+                profiling: false,
+                recorder,
                 rate,
                 clock: clock.clone(),
                 ready: tx,
                 retired: done,
                 outstanding: 0,
                 latest: None,
+                previews,
+                finished: returns,
+                preview_slots: 0,
+                preview_id: 0,
+                next_preview: None,
             },
             Callback {
+                rate,
+                profiling: false,
+                tap,
                 clock,
                 ready: rx,
                 retired: back,
+                previews: requests,
+                finished,
+                monitor: None,
                 current: None,
                 pending: None,
                 tail: None,
                 ordinal: 0,
+                region: 0,
                 fade: (rate / 200).max(1),
                 left: 0,
             },
@@ -181,7 +322,17 @@ impl Audio {
         let channels = config.channels as usize;
         let (mut audio, mut cb) = Self::pair(config.sample_rate);
         let clock = audio.clock.clone();
-        let error = move |_| clock.lost.store(true, Release);
+        static PROFILE: OnceLock<bool> = OnceLock::new();
+        cb.profiling = *PROFILE.get_or_init(|| {
+            std::env::var_os("TIDEBOX_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        });
+        let error = move |error: cpal::Error| {
+            if error.kind() == cpal::ErrorKind::Xrun {
+                clock.profile.xruns.fetch_add(1, Relaxed);
+            } else {
+                clock.lost.store(true, Release);
+            }
+        };
         macro_rules! build {
             ($ty:ty) => {
                 device.build_output_stream(
@@ -203,6 +354,7 @@ impl Audio {
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
         audio._stream = Some(stream);
+        audio.profiling = *PROFILE.get().unwrap();
         Ok(audio)
     }
     pub fn request(&mut self, number: u64) {
@@ -216,6 +368,15 @@ impl Audio {
         }
     }
     pub fn poll(&mut self) {
+        while self.finished.pop().is_ok() {
+            self.preview_slots -= 1;
+        }
+        if self.preview_slots < CAPACITY
+            && let Some(p) = self.next_preview.take()
+        {
+            self.previews.push(p).unwrap_or_else(|_| unreachable!());
+            self.preview_slots += 1;
+        }
         while self.retired.pop().is_ok() {
             self.outstanding -= 1
         }
@@ -226,13 +387,40 @@ impl Audio {
             self.outstanding += 1
         }
     }
+    pub fn set_loop(&self, range: Option<std::ops::Range<usize>>) {
+        let packed = range
+            .filter(|r| !r.is_empty() && u32::try_from(r.end).is_ok())
+            .map_or(0, |r| ((r.start as u64) << 32) | r.end as u64);
+        self.clock.region.store(packed, Release);
+    }
     pub fn seek(&self, cycle: usize) {
         self.clock.seek.store(cycle as u64 + 1, Release)
     }
+    pub fn preview(&mut self, voice: Box<PreviewVoice>) {
+        self.preview_id += 1;
+        self.clock.preview.store(self.preview_id, Release);
+        self.next_preview = Some(Audition {
+            number: self.preview_id,
+            voice,
+        });
+        self.poll();
+    }
+    pub fn stop_preview(&mut self) {
+        self.clock.preview.store(0, Release);
+        self.next_preview = None;
+    }
+    pub fn previewing(&self) -> bool {
+        self.clock.preview.load(Acquire) != 0
+    }
     pub fn stop(&mut self) {
+        self.end_recording();
+        self.stop_preview();
         self.request(0);
         self.clock.seek.store(0, Release);
         self.clock.stop.store(true, Release)
+    }
+    pub fn xruns(&self) -> u64 {
+        self.clock.profile.xruns.load(Relaxed)
     }
     pub fn lost(&self) -> bool {
         self.clock.lost.load(Acquire)
@@ -256,6 +444,21 @@ mod tests {
             &Mix::new(),
             0.8,
         ))
+    }
+    #[test]
+    fn callback_budget_counts_frames_not_samples() {
+        let (audio, mut callback) = Audio::pair(48000);
+        callback.fill(&mut [0f32; 96], 2);
+        let p = &audio.clock.profile;
+        assert_eq!(p.calls.load(Relaxed), 0);
+        p.block(1_000_000, 48, 48000);
+        p.block(1_000_001, 48, 48000);
+        assert_eq!(p.over_budget.load(Relaxed), 1);
+        assert_eq!(p.total_ns.load(Relaxed), 2_000_001);
+        assert_eq!(p.max_ns.load(Relaxed), 1_000_001);
+        callback.profiling = true;
+        callback.fill(&mut [0f32; 96], 2);
+        assert_eq!(p.calls.load(Relaxed), 3);
     }
     #[test]
     fn boundaries_and_late_results() {
@@ -344,6 +547,72 @@ mod tests {
         assert_eq!(a.position(), 512);
     }
     #[test]
+    fn region_wrap_seek_and_apply() {
+        let src = r#"setcpm(60);length(12);track("Held",note("c3").slow(3).gain(0.02));"#;
+        let make = |src: &str| {
+            Box::new(Renderer::new(
+                prepare(compile(src).unwrap().into(), None, false).unwrap(),
+                8000,
+                &Mix::new(),
+                0.8,
+            ))
+        };
+        let (mut a, mut cb) = Audio::pair(8000);
+        a.set_loop(Some(4..8));
+        a.request(1);
+        a.submit(1, make(src));
+        let mut buf = vec![0f32; 32000];
+        for chunk in buf[..31999].chunks_mut(113) {
+            cb.fill(chunk, 1);
+        }
+        assert_eq!(a.position(), 63999);
+        assert!(buf[..200].iter().any(|s| s.abs() > 0.0001));
+        a.request(2);
+        a.submit(2, make(src));
+        cb.fill(&mut buf[..1], 1);
+        assert_eq!((a.position(), a.active()), (32000, 1));
+        cb.fill(&mut buf[..131], 1);
+        assert_eq!((a.position(), a.active()), (32131, 2));
+        a.seek(6);
+        cb.fill(&mut buf[..1], 1);
+        assert_eq!(a.position(), 48001);
+        a.set_loop(Some(5..6));
+        cb.fill(&mut buf[..8001], 1);
+        assert_eq!(a.position(), 40001);
+        a.set_loop(None);
+        cb.fill(&mut buf[..24000], 1);
+        assert_eq!(a.position(), 64001);
+        a.set_loop(Some(4..8));
+        a.request(3);
+        a.submit(3, make(&src.replace("12", "2")));
+        cb.fill(&mut buf[..23], 1);
+        assert_eq!((a.active(), a.position()), (3, 23));
+        assert!(!cb.current.as_ref().unwrap().renderer.looping());
+        a.stop();
+        cb.fill(&mut buf[..1], 1);
+        a.request(4);
+        a.submit(4, make(src));
+        cb.fill(&mut buf[..1], 1);
+        assert_eq!(a.position(), 32001);
+    }
+    #[test]
+    fn loop_omits_outside_attacks() {
+        let s=compile(r#"setcpm(60);length(3);track("A",arrange([1,note("a4").legato(0.1)],[1,silence()],[1,note("c4")]));"#).unwrap();
+        let mut r = Renderer::new(
+            prepare(s.into(), None, false).unwrap(),
+            8000,
+            &Mix::new(),
+            0.8,
+        );
+        r.set_loop(Some(1..2));
+        for _ in 0..17000 {
+            assert_eq!(r.render(), [0.; 2]);
+        }
+        assert_eq!(r.position, 9000);
+        r.set_loop(None);
+        assert!((0..9000).any(|_| r.render() != [0.; 2]));
+    }
+    #[test]
     fn chunks() {
         let render = |n: usize| {
             let (mut a, mut cb) = Audio::pair(48000);
@@ -367,6 +636,50 @@ mod tests {
             .filter(|x| x[0] <= 0. && x[1] > 0.)
             .count();
         assert!(crossings.abs_diff(440) <= 1, "{crossings}")
+    }
+    #[test]
+    fn preview_ignores_transport_and_outlives_cycle() {
+        use crate::samples::{Prepared, Sample};
+        let score = Arc::new(compile(r#"length(1);track("Preview",s("bd:0"));"#).unwrap());
+        let build = || {
+            Box::new(
+                PreviewVoice::new(
+                    Prepared {
+                        score: score.clone(),
+                        samples: vec![Sample {
+                            rate: 4000,
+                            frames: vec![[0.2; 2]; 12000],
+                        }],
+                        ids: vec![vec![Some(0)]],
+                    },
+                    8000,
+                    0.8,
+                )
+                .unwrap(),
+            )
+        };
+        let (mut a, mut cb) = Audio::pair(8000);
+        for _ in 0..10 {
+            a.preview(build());
+        }
+        let mut buf = vec![0f32; 25000];
+        cb.fill(&mut buf[..1], 1);
+        a.poll();
+        cb.fill(&mut buf, 1);
+        assert!(buf[23000] > 0. && buf[24000..].iter().all(|x| *x == 0.));
+        assert_eq!((a.position(), a.active(), a.previewing()), (0, 0, false));
+        a.request(1);
+        a.submit(1, make(30));
+        a.preview(build());
+        cb.fill(&mut buf[..400], 2);
+        assert!(buf[399] > 0.);
+        a.stop_preview();
+        cb.fill(&mut buf[..400], 2);
+        assert_eq!((a.position(), a.active(), buf[399]), (400, 1, 0.));
+        a.preview(build());
+        a.stop();
+        cb.fill(&mut buf, 1);
+        assert!(buf.iter().all(|v| *v == 0.));
     }
     #[test]
     fn voices() {

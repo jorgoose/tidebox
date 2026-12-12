@@ -11,6 +11,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Tidebox",
         options,
-        Box::new(|cc| Ok(Box::new(app::Studio::new(&cc.egui_ctx)))),
+        Box::new(|cc| Ok(Box::new(app::Studio::with_recovery(&cc.egui_ctx)))),
     )
 }

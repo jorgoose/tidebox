@@ -1,7 +1,116 @@
 use crate::pattern::*;
 use rhai::{Array, Dynamic, Engine, EvalAltResult};
+use std::ops::Range;
 use std::{cell::RefCell, rc::Rc};
-pub type Diagnostic = String;
+
+#[derive(Debug)]
+pub struct Diagnostic {
+    pub message: String,
+    /// Half-open character offsets into the exact submitted source.
+    pub span: Option<Range<usize>>,
+}
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl From<String> for Diagnostic {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            span: None,
+        }
+    }
+}
+impl From<&str> for Diagnostic {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+struct MiniError {
+    key: &'static str,
+    input: String,
+    offset: usize,
+}
+impl MiniError {
+    fn literal(&self, call: &str) -> Option<Range<usize>> {
+        let quoted = call
+            .strip_prefix(self.key)?
+            .trim_start()
+            .strip_prefix('(')?
+            .trim_start()
+            .strip_prefix('"')?;
+        let prefix = call[..call.len() - quoted.len()].chars().count();
+        let mut raw = quoted.chars();
+        let mut pos = prefix;
+        let mut start = None;
+        let mut end = None;
+        for (byte, decoded) in self.input.char_indices() {
+            if byte == self.offset {
+                start = Some(pos);
+            }
+            if start.is_some()
+                && end.is_none()
+                && pos > start?
+                && (decoded.is_whitespace() || "[]<>,!*@()".contains(decoded))
+            {
+                end = Some(pos);
+            }
+            let ch = match raw.next()? {
+                '"' => return None,
+                '\\' => {
+                    pos += 1;
+                    match raw.next()? {
+                        c @ ('"' | '\\') => c,
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        _ => return None,
+                    }
+                }
+                c => c,
+            };
+            if ch != decoded {
+                return None;
+            }
+            pos += 1;
+        }
+        if raw.next()? != '"' || !raw.as_str().trim_start().starts_with(')') {
+            return None;
+        }
+        if self.offset == self.input.len() {
+            return Some(pos..pos);
+        }
+        Some(start?..end.unwrap_or(pos))
+    }
+}
+fn locate(source: &str, pos: rhai::Position, mini: Option<&MiniError>) -> Option<Range<usize>> {
+    let line = pos.line()?.checked_sub(1)?;
+    let col = pos.position()?.checked_sub(1)?;
+    let mut lines = source.split('\n');
+    let mut start = 0;
+    for _ in 0..line {
+        start += lines.next()?.len() + 1;
+    }
+    let row = lines.next()?;
+    let byte = start
+        + row
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(row.len()))
+            .nth(col)?;
+    let offset = source[..byte].chars().count();
+    let tail = &source[byte..];
+    if let Some(span) = mini.and_then(|m| m.literal(tail)) {
+        return Some(offset + span.start..offset + span.end);
+    }
+    let n = tail
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .count();
+    Some(offset..offset + n.max(usize::from(!tail.is_empty())))
+}
 #[derive(Debug)]
 pub struct Score {
     pub bpm: f64,
@@ -306,10 +415,18 @@ pub fn compile(source: &str) -> Result<Score, Diagnostic> {
         .register_type_with_name::<Pattern>("Pattern");
     // Rhai counts function calls, not the size of strings passed to Rust.
     let input_budget = Rc::new(RefCell::new(Budget(1_000_000)));
+    let failure = Rc::new(RefCell::new(None));
+    let failed = failure.clone();
     let parse = move |key, d: Dynamic| -> Script<Mini> {
         let input = text(d)?;
         input_budget.borrow_mut().spend(input.len())?;
-        Ok(Mini::parse(key, &input)?)
+        Mini::parse(key, &input).map_err(|err| {
+            *failed.borrow_mut() = err
+                .strip_prefix("mini offset ")
+                .and_then(|s| s.split([' ', ':']).next()?.parse().ok())
+                .map(|offset| MiniError { key, input, offset });
+            err.into()
+        })
     };
     for key in ["s", "n", "note"] {
         let parse = parse.clone();
@@ -388,7 +505,16 @@ pub fn compile(source: &str) -> Result<Score, Diagnostic> {
         s.tracks.push((name.into(), p));
         Ok(())
     });
-    engine.run(source).map_err(|e| e.to_string())?;
+    engine.run(source).map_err(|e| {
+        let pos = e.position();
+        let message = e.to_string();
+        let failed = failure.borrow();
+        let mini = failed.as_ref().filter(|_| message.contains("mini offset "));
+        Diagnostic {
+            message,
+            span: locate(source, pos, mini),
+        }
+    })?;
     let mut s = song.borrow_mut();
     if s.tracks.is_empty() {
         return Err("declare at least one track".into());

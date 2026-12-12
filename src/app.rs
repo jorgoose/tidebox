@@ -1,5 +1,17 @@
+mod browser;
+use browser::{BrowserJobs, SampleBrowser};
+mod editing;
+use editing::{EditorState, take_key};
+mod recovery;
+use recovery::Recovery;
+use std::time::Instant;
+mod theme;
+mod transport;
+use theme::*;
+mod mixer;
+mod timeline;
 mod view;
-use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, Panel, Ui, ViewportCommand};
+use eframe::egui::{self, Color32, Key, Modifiers, Panel, Ui, ViewportCommand};
 use std::{
     path::PathBuf,
     sync::{
@@ -10,20 +22,34 @@ use std::{
 };
 use tidebox::export::Snapshot;
 use tidebox::{
-    Score,
-    audio::Audio,
+    Diagnostic, Score,
+    audio::{Audio, RecordingState},
     compile,
     engine::{Controls, Renderer},
     project::Project,
     samples,
 };
-const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Workspace {
+    #[default]
+    Split,
+    Score,
+    Mix,
+    Arrangement,
 }
-const BG: Color32 = rgb(23, 27, 34);
-const TEAL: Color32 = rgb(86, 217, 193);
-const GOLD: Color32 = rgb(245, 188, 99);
-const RED: Color32 = rgb(255, 128, 126);
+impl Workspace {
+    fn editor(self) -> bool {
+        matches!(self, Self::Split | Self::Score)
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Split => "Split",
+            Self::Score => "Score",
+            Self::Mix => "Mix",
+            Self::Arrangement => "Arrangement",
+        }
+    }
+}
 const EXAMPLES: [(&str, &str); 4] = [
     ("Prism", include_str!("../examples/prism.rhai")),
     ("Halo", include_str!("../examples/halo.rhai")),
@@ -42,23 +68,34 @@ enum Replace {
 }
 enum Job {
     Play(u32, usize),
-    Inspect,
-    Fetch,
     Preview,
 }
 enum Reply {
-    Ready(u64, u64, Result<Box<Renderer>, String>),
-    Banks(u64, Result<Vec<String>, String>),
-    Fetched(u64, Result<(), String>),
-    Preview(u64, Result<Snapshot, String>),
+    Ready(u64, u64, Result<(Box<Renderer>, String), Diagnostic>),
+    Checked(u64, Result<(), Diagnostic>),
+    Browser(browser::ResultMsg),
+    Preview(u64, Result<Snapshot, Diagnostic>),
     Progress(u32),
     Exported(Result<PathBuf, String>),
 }
 type Playing = (u64, Arc<Controls>);
 pub struct Studio {
+    workspace: Workspace,
+    hint: Option<&'static str>,
     doc: Project,
+    editor_state: EditorState,
+    selected_track: Option<String>,
+    reveal_mix: bool,
+    reveal_lane: bool,
+    lane_ends: Vec<Vec<f32>>,
+    meters: Vec<mixer::Meter>,
+    meter_time: Instant,
     path: Option<PathBuf>,
     dirty: bool,
+    recovery: Option<Recovery>,
+    recovery_error: Option<String>,
+    pending_source: Option<String>,
+    last_played: Option<String>,
     confirm: Option<Replace>,
     closing: bool,
     root: Option<PathBuf>,
@@ -72,42 +109,69 @@ pub struct Studio {
     live: Option<Playing>,
     queued: Option<Playing>,
     audio: Option<Audio>,
+    xruns: u64,
+    warn_xrun: bool,
+    take_path: Option<PathBuf>,
+    take_status: Option<Result<Option<PathBuf>, String>>,
     retry: bool,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
     error: Option<String>,
+    diagnostic: Option<Diagnostic>,
+    check_due: Option<Instant>,
+    checking: bool,
+    explicit: Option<u64>,
     message: String,
     help: bool,
-    banks: Option<Vec<String>>,
+    reference: usize,
+    browser: Option<SampleBrowser>,
+    browser_jobs: BrowserJobs,
     preview: Option<Snapshot>,
     destination: Option<PathBuf>,
     progress: Option<u32>,
     stems: bool,
     export_status: Option<Result<PathBuf, String>>,
     zoom: f32,
+    selection: Option<std::ops::Range<usize>>,
+    loop_enabled: bool,
+    drag_origin: Option<usize>,
+}
+fn modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
+    egui::Modal::new(egui::Id::unique(id))
+        .frame(egui::Frame::window(&ctx.style_of(ctx.theme())).inner_margin(16))
+}
+fn primary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(text).strong().color(BG)).fill(TEAL)
+}
+fn footer(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.);
+    ui.separator();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
 }
 impl Studio {
     pub fn new(ctx: &egui::Context) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BG;
-        visuals.extreme_bg_color = rgb(16, 20, 26);
-        visuals.selection.bg_fill = rgb(36, 107, 104);
-        visuals.override_text_color = Some(rgb(211, 221, 230));
-        ctx.set_visuals(visuals);
-        ctx.style_mut_of(ctx.theme(), |s| {
-            s.text_styles
-                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(15.));
-            s.spacing.item_spacing = egui::vec2(8., 6.);
-            s.spacing.slider_width = 110.;
-        });
+        theme::install(ctx);
         let (tx, rx) = mpsc::channel();
         let doc = Project::new(EXAMPLES[0].1);
         let score = Arc::new(compile(&doc.source).expect("bundled Prism"));
-        Self {
+        let mut app = Self {
+            workspace: Workspace::Split,
+            hint: None,
             doc,
+            editor_state: EditorState::default(),
+            selected_track: None,
+            reveal_mix: false,
+            reveal_lane: false,
+            lane_ends: Vec::new(),
+            meters: Vec::new(),
+            meter_time: Instant::now(),
             score,
             path: None,
             dirty: false,
+            recovery: None,
+            recovery_error: None,
+            pending_source: None,
+            last_played: None,
             confirm: None,
             closing: false,
             root: None,
@@ -120,20 +184,156 @@ impl Studio {
             live: None,
             queued: None,
             audio: None,
+            xruns: 0,
+            warn_xrun: false,
+            take_path: None,
+            take_status: None,
             retry: false,
             tx,
             rx,
             error: None,
-            message: "Ready  /  Prism".into(),
+            diagnostic: None,
+            check_due: None,
+            checking: false,
+            explicit: None,
+            message: String::new(),
             help: false,
-            banks: None,
+            reference: 0,
+            browser: None,
+            browser_jobs: BrowserJobs::default(),
             preview: None,
             destination: None,
             progress: None,
             stems: true,
             export_status: None,
             zoom: 1.,
+            selection: None,
+            loop_enabled: false,
+            drag_origin: None,
+        };
+        app.editor_state.index(&app.doc.source);
+        app.score_installed();
+        app
+    }
+    fn toggle_workspace(&mut self, target: Workspace) {
+        self.workspace = if self.workspace == target {
+            Workspace::Split
+        } else {
+            target
+        };
+    }
+    fn expand_button(&mut self, ui: &mut Ui, target: Workspace) {
+        let restore = self.workspace == target;
+        if ui
+            .button(if restore { "Restore" } else { "Expand" })
+            .on_hover_text(if restore {
+                "Restore Split view".into()
+            } else {
+                format!("Expand {}", target.name())
+            })
+            .clicked()
+        {
+            self.toggle_workspace(target);
         }
+    }
+    fn view_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("View", |ui| {
+            for view in [
+                Workspace::Split,
+                Workspace::Score,
+                Workspace::Mix,
+                Workspace::Arrangement,
+            ] {
+                if ui
+                    .selectable_label(self.workspace == view, view.name())
+                    .clicked()
+                {
+                    self.workspace = view;
+                    ui.close();
+                }
+            }
+        });
+    }
+    fn score_installed(&mut self) {
+        self.lane_ends = self.score.tracks.iter().map(timeline::end_index).collect();
+        self.meters.clear();
+        self.meters
+            .resize(self.score.tracks.len() + 1, mixer::Meter::default());
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|r| r.end > self.score.cycles as usize)
+        {
+            self.clear_loop();
+        }
+        for tr in &self.score.tracks {
+            if !self.doc.mix.contains_key(&tr.name) {
+                self.doc.mix.insert(tr.name.clone(), Default::default());
+            }
+        }
+        if !self
+            .score
+            .tracks
+            .iter()
+            .any(|tr| Some(&tr.name) == self.selected_track.as_ref())
+        {
+            self.selected_track = self.score.tracks.first().map(|tr| tr.name.clone());
+        }
+    }
+    fn select_track(&mut self, i: usize, from_mixer: bool) {
+        let name = &self.score.tracks[i].name;
+        if self.selected_track.as_ref() != Some(name) {
+            self.selected_track = Some(name.clone());
+            self.reveal_lane = from_mixer;
+            self.reveal_mix = !from_mixer;
+        }
+    }
+    fn any_solo(&self) -> bool {
+        self.score.tracks.iter().any(|t| self.doc.mix[&t.name].solo)
+    }
+    fn project_changed(&mut self) {
+        self.dirty = true;
+        if let Some(r) = &mut self.recovery {
+            r.changed(Instant::now());
+        }
+    }
+    fn clear_recovery(&mut self, ctx: &egui::Context) {
+        if let Some(r) = &mut self.recovery {
+            r.clear(ctx);
+        }
+    }
+    fn source_changed(&mut self) {
+        self.editor_state.index(&self.doc.source);
+        self.draft += 1;
+        self.error = None;
+        self.diagnostic = None;
+        self.check_due =
+            (!self.doc.source.is_empty()).then(|| Instant::now() + Duration::from_millis(350));
+        self.message.clear();
+        self.project_changed();
+    }
+    fn mix_changed(&mut self) {
+        self.project_changed();
+        for (_, controls) in self.live.iter().chain(self.queued.iter()) {
+            controls.update(&self.doc.mix, self.doc.master);
+        }
+    }
+    fn set_root(&mut self, root: Option<PathBuf>) {
+        if self.root != root {
+            self.root = root;
+            self.draft += 1;
+            self.error = None;
+            self.diagnostic = None;
+            self.stop_audition();
+            self.message = "Sample root changed  /  Ctrl+Enter to apply".into();
+        }
+    }
+    fn modal_open(&self) -> bool {
+        self.help
+            || self.confirm.is_some()
+            || self.browser.is_some()
+            || self.preview.is_some()
+            || self.recovery.as_ref().is_some_and(Recovery::offering)
     }
     fn name(&self) -> &str {
         self.path
@@ -150,21 +350,36 @@ impl Studio {
         })
     }
     fn stop(&mut self) {
+        self.stop_audition();
         self.generation += 1;
         self.requested = None;
         self.preparing = false;
         self.running = false;
         self.live = None;
+        self.meters.fill(mixer::Meter::default());
         self.queued = None;
+        self.pending_source = None;
         self.live_draft = None;
         if let Some(a) = &mut self.audio {
             a.stop()
         }
-        self.message = "Stopped".into()
+        self.message.clear();
     }
-    fn device_error(&mut self, e: String) {
+    fn finish_take(&mut self, result: Result<Option<PathBuf>, String>, ctx: &egui::Context) {
+        if result.is_err() && self.closing {
+            self.closing = false;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        self.take_status = Some(result);
+        self.take_path = None;
+    }
+    fn device_error(&mut self, ctx: &egui::Context, e: String) {
         self.stop();
-        self.audio = None;
+        if let Some(mut audio) = self.audio.take()
+            && let Some(result) = audio.shutdown()
+        {
+            self.finish_take(result, ctx);
+        }
         self.retry = true;
         self.error = Some(format!("Audio: {e}. Retry or export offline."))
     }
@@ -174,7 +389,26 @@ impl Studio {
         }
         self.play_from(ctx, 0)
     }
+    fn publish_loop(&self) {
+        if let Some(a) = &self.audio {
+            a.set_loop(if self.loop_enabled {
+                self.selection.clone()
+            } else {
+                None
+            });
+        }
+    }
+    fn clear_loop(&mut self) {
+        self.selection = None;
+        self.drag_origin = None;
+        self.loop_enabled = false;
+        self.publish_loop();
+    }
     fn audition(&mut self, ctx: &egui::Context, cycle: usize) {
+        if self.loop_enabled && self.selection.as_ref().is_some_and(|r| !r.contains(&cycle)) {
+            self.loop_enabled = false;
+            self.publish_loop();
+        }
         if self.running {
             if let Some(audio) = &self.audio {
                 audio.seek(cycle)
@@ -183,28 +417,62 @@ impl Studio {
             self.play_from(ctx, cycle)
         }
     }
-    fn play_from(&mut self, ctx: &egui::Context, cycle: usize) {
+    fn ensure_audio(&mut self) -> Result<u32, String> {
         if self.audio.is_none() {
-            match Audio::open() {
-                Ok(a) => self.audio = Some(a),
-                Err(e) => {
-                    self.device_error(e);
-                    return;
-                }
-            }
+            self.audio = Some(Audio::open()?);
+            self.xruns = 0;
+            self.warn_xrun = false;
+            self.publish_loop();
         }
         self.retry = false;
+        Ok(self.audio.as_ref().unwrap().rate)
+    }
+    fn play_from(&mut self, ctx: &egui::Context, cycle: usize) {
+        let rate = match self.ensure_audio() {
+            Ok(rate) => rate,
+            Err(e) => {
+                self.device_error(ctx, e);
+                return;
+            }
+        };
+        self.publish_loop();
         self.generation += 1;
         self.queued = None;
+        self.pending_source = None;
         self.requested = Some(self.draft);
         self.preparing = true;
         let audio = self.audio.as_mut().unwrap();
         audio.request(self.generation);
-        let rate = audio.rate;
         self.job(ctx, Job::Play(rate, cycle))
+    }
+    fn check_source(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.check_due else { return };
+        if self.checking {
+            return;
+        }
+        let now = Instant::now();
+        if now < due {
+            ctx.request_repaint_after(due - now);
+            return;
+        }
+        self.check_due = None;
+        self.checking = true;
+        let (source, rev, tx, ctx) = (
+            self.doc.source.clone(),
+            self.draft,
+            self.tx.clone(),
+            ctx.clone(),
+        );
+        std::thread::spawn(move || {
+            let _ = tx.send(Reply::Checked(rev, compile(&source).map(drop)));
+            ctx.request_repaint();
+        });
     }
     fn job(&mut self, ctx: &egui::Context, job: Job) {
         self.error = None;
+        self.diagnostic = None;
+        self.explicit = Some(self.draft);
+        self.check_due = None;
         let ctx = ctx.clone();
         let tx = self.tx.clone();
         let doc = self.doc.clone();
@@ -212,13 +480,10 @@ impl Studio {
         let g = self.generation;
         let rev = self.draft;
         let name = self.name().to_owned();
-        self.message = match job {
-            Job::Play(..) => "Preparing audio",
-            Job::Inspect => "Reading sample names",
-            Job::Fetch => "Fetching referenced WAVs",
-            Job::Preview => "Reading arrangement",
+        self.message.clear();
+        if matches!(job, Job::Preview) {
+            self.message.push_str("Reading arrangement");
         }
-        .into();
         std::thread::spawn(move || {
             let score = compile(&doc.source).map(Arc::new);
             let reply = match job {
@@ -226,7 +491,9 @@ impl Studio {
                     g,
                     rev,
                     score
-                        .and_then(|s| samples::prepare(s, root.as_deref(), false))
+                        .and_then(|s| {
+                            samples::prepare(s, root.as_deref(), false).map_err(Diagnostic::from)
+                        })
                         .map(|p| {
                             let start = cycle.min(p.score.cycles as usize - 1);
                             let mut renderer =
@@ -234,23 +501,8 @@ impl Studio {
                             if start != 0 {
                                 renderer.seek_cycle(start as u64);
                             }
-                            renderer
+                            (renderer, doc.source)
                         }),
-                ),
-                Job::Inspect => Reply::Banks(
-                    rev,
-                    score.map(|s| {
-                        samples::required(&s)
-                            .into_iter()
-                            .map(str::to_owned)
-                            .collect()
-                    }),
-                ),
-                Job::Fetch => Reply::Fetched(
-                    rev,
-                    score
-                        .and_then(|s| samples::prepare(s, root.as_deref(), true))
-                        .map(|_| ()),
                 ),
                 Job::Preview => Reply::Preview(
                     rev,
@@ -267,12 +519,28 @@ impl Studio {
             ctx.request_repaint();
         });
     }
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(result) = self.audio.as_mut().and_then(Audio::poll_recording) {
+            self.finish_take(result, ctx);
+        }
+        if let Some(audio) = &self.audio {
+            let count = audio.xruns();
+            if count != self.xruns {
+                self.xruns = count;
+                self.warn_xrun = true;
+            }
+        }
         if self.audio.as_ref().is_some_and(Audio::lost) {
-            self.device_error("Output device lost".into())
+            self.device_error(ctx, "Output device lost".into())
         }
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
+                Reply::Checked(rev, result) => {
+                    self.checking = false;
+                    if rev == self.draft && self.explicit != Some(rev) {
+                        self.diagnostic = result.err();
+                    }
+                }
                 Reply::Ready(g, rev, res) if g == self.generation => {
                     self.preparing = false;
                     if rev != self.draft {
@@ -280,29 +548,19 @@ impl Studio {
                         continue;
                     }
                     match res {
-                        Ok(r) => {
+                        Ok((r, source)) => {
+                            self.pending_source = Some(source);
                             r.controls.update(&self.doc.mix, self.doc.master);
                             self.queued = Some((g, r.controls.clone()));
                             self.audio.as_mut().unwrap().submit(g, r);
-                            self.message = "Queued for the next cycle".into()
                         }
                         Err(e) => {
-                            self.error = Some(e);
+                            self.diagnostic = Some(e);
                             self.requested = None
                         }
                     }
                 }
-                Reply::Banks(rev, res) if rev == self.draft => match res {
-                    Ok(names) => {
-                        self.banks = Some(names);
-                        self.message.clear()
-                    }
-                    Err(e) => self.error = Some(e),
-                },
-                Reply::Fetched(rev, res) if rev == self.draft => match res {
-                    Ok(()) => self.message = "Samples ready  /  Ctrl+Enter to play".into(),
-                    Err(e) => self.error = Some(e),
-                },
+                Reply::Browser(msg) => self.browser_result(ctx, msg),
                 Reply::Progress(p) => self.progress = Some(p),
                 Reply::Exported(result) => {
                     self.progress = None;
@@ -319,7 +577,7 @@ impl Studio {
                         self.preview = Some(score);
                         self.message.clear()
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => self.diagnostic = Some(e),
                 },
                 _ => (),
             }
@@ -330,14 +588,15 @@ impl Studio {
                 && *g == a.active()
             {
                 self.score = c.score.clone();
+                self.score_installed();
                 self.live = self.queued.take();
+                self.last_played = self.pending_source.take();
                 self.live_draft = self.requested.take();
                 self.running = true;
-                self.message = "Playing  /  edits land on the next cycle".into()
             }
         }
     }
-    fn save(&mut self, as_new: bool) -> bool {
+    fn save(&mut self, as_new: bool, ctx: &egui::Context) -> bool {
         let path = if as_new || self.path.is_none() {
             rfd::FileDialog::new()
                 .add_filter("Tidebox", &["tide"])
@@ -357,7 +616,9 @@ impl Studio {
         match self.doc.save(&path) {
             Ok(()) => {
                 self.path = Some(path);
+                self.error = None;
                 self.dirty = false;
+                self.clear_recovery(ctx);
                 self.message = "Saved".into();
                 true
             }
@@ -395,22 +656,35 @@ impl Studio {
             }
             Replace::Close => {
                 self.closing = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.stop();
+                ctx.request_repaint();
                 return;
             }
         };
+        self.clear_recovery(ctx);
+        self.load_document(doc, path);
+    }
+    fn load_document(&mut self, doc: Project, path: Option<PathBuf>) {
         self.stop();
+        self.last_played = None;
+        let font = self.editor_state.font;
+        self.editor_state = EditorState::default();
+        self.editor_state.font = font;
         self.doc = doc;
+        self.editor_state.index(&self.doc.source);
         self.path = path;
         self.dirty = false;
         self.draft += 1;
         self.error = None;
-        self.banks = None;
+        self.close_browser();
         self.preview = None;
         self.zoom = 1.;
+        self.clear_loop();
+        self.diagnostic = None;
+        self.check_due = None;
         self.score = Arc::new(compile(&self.doc.source).unwrap_or_else(|e| {
             if !self.doc.source.is_empty() {
-                self.error = Some(e)
+                self.diagnostic = Some(e)
             }
             Score {
                 cycles: 4,
@@ -418,11 +692,16 @@ impl Studio {
                 tracks: vec![],
             }
         }));
+        self.score_installed();
     }
-    fn top(&mut self, ui: &mut Ui) {
+    fn recording(&self) -> RecordingState {
+        self.audio
+            .as_ref()
+            .map_or(RecordingState::Idle, Audio::recording_state)
+    }
+    fn menus(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        ui.horizontal_centered(|ui| {
-            ui.colored_label(TEAL, egui::RichText::new("TIDEBOX").strong().size(16.));
+        ui.horizontal(|ui| {
             ui.menu_button("File", |ui| {
                 for (label, action) in [("New", Replace::New), ("Open…", Replace::Open)] {
                     if ui.button(label).clicked() {
@@ -433,8 +712,19 @@ impl Studio {
                 for (label, as_new) in [("Save", false), ("Save As…", true)] {
                     if ui.button(label).clicked() {
                         ui.close();
-                        self.save(as_new);
+                        self.save(as_new, &ctx);
                     }
+                }
+                let can_restore = self
+                    .last_played
+                    .as_ref()
+                    .is_some_and(|s| s != &self.doc.source);
+                if ui
+                    .add_enabled(can_restore, egui::Button::new("Restore last played source"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.restore_played(&ctx);
                 }
             });
             ui.menu_button("Examples", |ui| {
@@ -445,68 +735,19 @@ impl Studio {
                     }
                 }
             });
-            ui.add_sized(
-                [105., 22.],
-                egui::Label::new(format!(
-                    "{}{}",
-                    if self.dirty { "* " } else { "" },
-                    self.name()
-                ))
-                .truncate(),
-            );
-            ui.separator();
-            let label = if self.retry {
-                "Retry"
-            } else if self.running {
-                "Apply"
-            } else {
-                "Play"
-            };
-            if ui
-                .add(egui::Button::new(egui::RichText::new(label).strong().color(BG)).fill(TEAL))
-                .clicked()
-            {
-                self.play(&ctx)
-            }
-            if ui.button("Stop").clicked() {
-                self.stop()
-            }
-            let (state, tint) = if self.queued.is_some() {
-                ("Queued", GOLD)
-            } else if self.preparing {
-                ("Loading", GOLD)
-            } else if self.running {
-                ("Playing", TEAL)
-            } else {
-                ("Stopped", Color32::GRAY)
-            };
-            ui.colored_label(tint, state);
-            ui.separator();
-            let p = self.playhead();
-            ui.monospace(format!(
-                "{:.1} BPM   {:02}.{}",
-                self.score.bpm,
-                1 + p as usize,
-                1 + (p.fract() * 4.) as usize
-            ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(p) = self.progress {
-                    ui.colored_label(GOLD, format!("Export {p}%"));
-                } else if ui.button("Export").clicked() {
-                    self.job(&ctx, Job::Preview)
-                }
-                if ui.button("Samples").clicked() {
-                    self.job(&ctx, Job::Inspect)
-                }
-            });
+            self.view_menu(ui);
         });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.confirm.is_none() && self.recovery.as_ref().is_some_and(Recovery::offering) {
+            self.recovery_dialog(ctx);
+            return;
+        }
         if let Some(snapshot) = &self.preview {
             let mut render = false;
             let mut cancel = false;
-            egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
-                ui.set_width(420.);
+            modal(ctx, "export").show(ctx, |ui| {
+                ui.set_width(480.);
                 ui.heading("Export current draft");
                 if self.running && self.live_draft != Some(self.draft) {
                     ui.colored_label(GOLD, "Draft differs from playback");
@@ -521,7 +762,8 @@ impl Studio {
                     .max_height(140.)
                     .show(ui, |ui| {
                         for track in &snapshot.score.tracks {
-                            ui.label(&track.name);
+                            ui.add(egui::Label::new(&track.name).truncate())
+                                .on_hover_text(&track.name);
                         }
                     });
                 ui.checkbox(&mut self.stems, "Include stems");
@@ -532,11 +774,15 @@ impl Studio {
                     self.destination = Some(snapshot.next_destination(&parent));
                 }
                 if let Some(dir) = &self.destination {
-                    ui.label(format!("New folder: {}", dir.display()));
+                    let path = format!("New folder: {}", dir.display());
+                    ui.add(egui::Label::new(&path).truncate())
+                        .on_hover_text(&path);
+                } else {
+                    ui.weak("Choose a destination to enable Render.");
                 }
-                ui.horizontal(|ui| {
+                footer(ui, |ui| {
                     render = ui
-                        .add_enabled(self.destination.is_some(), egui::Button::new("Render"))
+                        .add_enabled(self.destination.is_some(), primary("Render"))
                         .clicked();
                     cancel = ui.button("Cancel").clicked();
                 });
@@ -560,34 +806,24 @@ impl Studio {
                 self.preview = None;
             }
         }
-        if let Some(status) = &self.export_status {
-            let mut open = true;
-            egui::Window::new("Export result")
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    match status {
-                        Ok(path) => {
-                            ui.colored_label(TEAL, format!("Written to {}", path.display()))
-                        }
-                        Err(e) => ui.colored_label(RED, e),
-                    };
-                });
-            if !open {
-                self.export_status = None
-            }
-        }
         if let Some(action) = self.confirm {
-            egui::Modal::new(egui::Id::unique("save?")).show(ctx, |ui| {
+            modal(ctx, "save?").show(ctx, |ui| {
+                ui.set_width(416.);
                 ui.heading("Save changes?");
-                ui.label(self.name());
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                ui.add(egui::Label::new(self.name()).truncate())
+                    .on_hover_text(self.name());
+                ui.weak("Discard loses unsaved score and mixer changes.");
+                footer(ui, |ui| {
+                    if ui.add(primary("Save")).clicked() {
                         self.confirm = None;
-                        if self.save(false) {
+                        if self.save(false, ctx) {
                             self.proceed(action, ctx)
                         }
                     }
-                    if ui.button("Discard").clicked() {
+                    if ui
+                        .button(egui::RichText::new("Discard").color(RED))
+                        .clicked()
+                    {
                         self.confirm = None;
                         self.proceed(action, ctx)
                     }
@@ -597,58 +833,26 @@ impl Studio {
                 });
             });
         }
-        if let Some(names) = &self.banks {
-            let summary = names.join(", ");
-            egui::Modal::new(egui::Id::unique("samples")).show(ctx, |ui| {
-                ui.set_max_width(480.);
-                ui.heading("Sample banks");
-                ui.label(format!(
-                    "Needed: {}",
-                    if summary.is_empty() {
-                        "synths only"
-                    } else {
-                        &summary
-                    }
-                ));
-                ui.label(
-                    self.root
-                        .as_ref()
-                        .map_or("No local root".into(), |p| p.display().to_string()),
-                );
-                if ui.button("Choose local root…").clicked()
-                    && let Some(p) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.root = Some(p);
-                    self.draft += 1;
-                    self.banks = None
-                }
-                ui.separator();
-                ui.label(format!("{}{}", samples::ORIGIN, samples::REV));
-                ui.hyperlink_to(
-                    "Dirt-Samples · check rights before using",
-                    format!(
-                        "https://github.com/tidalcycles/Dirt-Samples/tree/{}",
-                        samples::REV
-                    ),
-                );
-                if ui
-                    .add_enabled(
-                        !summary.is_empty(),
-                        egui::Button::new("Fetch used Dirt samples"),
-                    )
-                    .clicked()
-                {
-                    self.banks = None;
-                    self.job(ctx, Job::Fetch)
-                }
-                if ui.button("Close").clicked() {
-                    self.banks = None
+        if self.confirm.is_some() || self.preview.is_some() {
+            return;
+        }
+        self.sample_dialog(ctx);
+        if !self.help {
+            return;
+        }
+        modal(ctx,"reference").show(ctx,|ui|{
+            ui.set_width(620.);
+            ui.heading("Pattern reference");
+            ui.horizontal(|ui|{
+                for (i,name) in ["Patterns","Mix & samples","Shortcuts"].iter().enumerate() {
+                    ui.selectable_value(&mut self.reference,i,*name);
                 }
             });
-        }
-        egui::Window::new("Pattern reference")
-            .open(&mut self.help)
-            .show(ctx, |ui| {
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt(self.reference).max_height((ctx.content_rect().height()-248.).min(400.)).show(ui,|ui| {
+                ui.set_min_height(240.);
+                match self.reference {
+                0=>{
                 ui.label("Four beats per cycle · 20–400 BPM · 1–1024 cycles");
                 ui.monospace(
                     r#"setcpm(30); length(4);
@@ -660,53 +864,187 @@ s("bd:1 hh")   .s("arpy")   .n(2)   .note("a3")
 ~ rest    [a b] divide    [a,b] layer    <a b> alternate
 *3 subdivide    !2 repeat    @3 weight    x(3,8,1) Euclid
 .fast(2) .slow(2) .ply(3) .mask("1 0") .struct("x ~ x")
+major minor dorian phrygian mixolydian pentatonic chromatic"#);
+                }
+                1=>{
+                    ui.label("Mute overrides solo. Select a lane or strip, then Alt+M / Alt+S.");
+                    ui.label("Samples → choose a root → Audition or Insert a zero-based bank index. Only Fetch downloads files.");
+                    ui.monospace(r#"s("bd:1 hh")   .s("arpy")   .n(2)   .note("a3")
 .gain("0.2 0.4") .pan(0.5) .legato(1) .speed(-1)
 .attack(0.01) .decay(0.1) .sustain(0.6) .release(0.3)
-.begin(0) .end(1) .hpf(50) .lpf(6000) .crush(8) .distort(2)
-major minor dorian phrygian mixolydian pentatonic chromatic"#,
-                );
+.begin(0) .end(1) .hpf(50) .lpf(6000) .crush(8) .distort(2)"#);
+                    ui.label("Record arms a new WAV. End take keeps playing. Browser preview is not recorded. Export renders the full draft.");
+                }
+                _=>{
+                    for text in [
+                        "Ctrl+Enter play / apply · Ctrl+. stop and end take · Ctrl+S save",
+                        "Ctrl+/ comment · Ctrl+D duplicate · Alt+Up/Down move · Enter indent",
+                        "Ctrl+F/H find/replace · Shift+F3/F3 previous/next · Esc close",
+                        "Ctrl++/−/0 editor size · Alt+M/S mute/solo selected track",
+                        "Ruler: click to audition, drag to select cycles, then Loop. Clear releases the loop.",
+                        "File → Restore last played source replaces the draft. Undo to reverse."
+                    ] {ui.label(text);}
+                }
+                }
             });
+            footer(ui,|ui|if ui.add(primary("Close")).clicked(){self.help=false;self.editor_state.focus=true;});
+        });
+    }
+    fn pane(&mut self, ui: &mut Ui, view: Workspace) {
+        ui.set_min_size(ui.available_size());
+        let mut pane = ui.new_child(egui::UiBuilder::new().scope_id(egui::Id::unique(view.name())));
+        pane.shrink_clip_rect(pane.max_rect());
+        match view {
+            Workspace::Mix => self.mixer(&mut pane),
+            Workspace::Arrangement => self.timeline(&mut pane),
+            Workspace::Score | Workspace::Split => self.editor(&mut pane),
+        }
     }
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.poll();
-        if ctx.input(|i| i.viewport().close_requested()) && self.progress.is_some() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.message = "Wait for export to finish before closing".into();
-        } else if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.dirty {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.confirm = Some(Replace::Close)
+        let was_closing = self.closing;
+        self.hint = None;
+        let stopped = take_key(&ctx, Modifiers::CTRL, Key::Period);
+        if stopped {
+            self.stop();
         }
-        let shortcut = |key| {
-            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL, key)))
-        };
-        if shortcut(Key::Period) {
-            self.stop()
-        } else if self.confirm.is_none() && self.banks.is_none() && self.preview.is_none() {
-            if shortcut(Key::Enter) {
-                self.play(&ctx)
+        let escaped = self.modal_open() && take_key(&ctx, Modifiers::NONE, Key::Escape);
+        if escaped {
+            if self.confirm.is_some() {
+                self.confirm = None;
+            } else if self.browser.is_some() {
+                self.close_browser();
+                self.editor_state.focus = self.workspace.editor();
+            } else if self.preview.is_some() {
+                self.preview = None;
+            } else if self.help {
+                self.help = false;
+                self.editor_state.focus = true;
+            } else if let Some(recovery) = &mut self.recovery {
+                recovery.later();
             }
-            if shortcut(Key::S) {
-                self.save(false);
+        }
+        self.poll(&ctx);
+        self.read_meters();
+        if self.closing {
+            if self.recording() == RecordingState::Idle {
+                self.clear_recovery(&ctx);
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.request_repaint_after(Duration::from_millis(33));
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.heading("Finishing live take…");
+                });
             }
+            return;
+        }
+        if !was_closing && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.progress.is_some() {
+                self.message = "Wait for export to finish before closing".into();
+            } else {
+                self.close_browser();
+                self.preview = None;
+                self.help = false;
+                self.replace(Replace::Close, &ctx);
+                if self.closing {
+                    return;
+                }
+            }
+        }
+        // egui keeps the previous modal layer through the first frame after closing.
+        if self.editor_state.focus
+            && ctx.memory(|m| m.top_modal_layer().is_some())
+            && !self.modal_open()
+        {
+            ctx.request_repaint();
+        } else if std::mem::take(&mut self.editor_state.focus) && !self.modal_open() {
+            ctx.memory_mut(|m| m.request_focus(editing::draft_id()));
+            if let Some(range) = self.editor_state.last {
+                self.select(&ctx, range, false);
+            }
+        }
+        let shortcut = |key| take_key(&ctx, Modifiers::CTRL, key);
+        if !stopped && !escaped && !self.modal_open() {
+            if !self.search_focused(&ctx) {
+                if shortcut(Key::Enter) {
+                    self.play(&ctx)
+                }
+                if shortcut(Key::S) {
+                    self.save(false, &ctx);
+                }
+            }
+            self.edit_keys(&ctx);
         }
         Panel::top("top")
             .resizable(false)
-            .exact_size(42.)
+            .exact_size(60.)
+            .frame(egui::Frame::NONE.fill(RAIL))
             .show(ui, |ui| self.top(ui));
-        Panel::bottom("bottom")
-            .resizable(true)
-            .default_size(220.)
-            .size_range(100. ..=ui.available_height() * 0.65)
-            .show(ui, |ui| self.timeline(ui));
-        Panel::right("right")
-            .resizable(true)
-            .default_size(245.)
-            .size_range(220. ..=400.)
-            .show(ui, |ui| self.mixer(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.editor(ui));
+        let mut rail = Panel::bottom("feedback")
+            .exact_size(28.)
+            .frame(egui::Frame::NONE.fill(RAIL))
+            .show(ui, |ui| {
+                ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(ui.max_rect().shrink2(egui::vec2(8., 0.)))
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                )
+            })
+            .inner;
+        let view = self.workspace;
+        if matches!(view, Workspace::Split | Workspace::Mix) {
+            Panel::bottom("bottom")
+                .resizable(true)
+                .default_size(220.)
+                .size_range(144. ..=(ui.available_height() - 264.).max(144.))
+                .show(ui, |ui| self.pane(ui, Workspace::Arrangement));
+        }
+        if view == Workspace::Split {
+            Panel::right("right")
+                .resizable(true)
+                .default_size(272.)
+                .size_range(240. ..=(ui.available_width() - 520.).clamp(240., 420.))
+                .show(ui, |ui| self.pane(ui, Workspace::Mix));
+        }
+        let mut frame = egui::Frame::central_panel(ui.style());
+        if view.editor() {
+            frame.fill = BG;
+        }
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            self.pane(
+                ui,
+                if view.editor() {
+                    Workspace::Score
+                } else {
+                    view
+                },
+            );
+        });
+        if !self.workspace.editor() {
+            self.editor_state.focus = false;
+            if self.search_focused(&ctx) || ctx.memory(|m| m.has_focus(editing::draft_id())) {
+                ctx.memory_mut(|m| m.stop_text_input());
+            }
+        }
         self.dialogs(&ctx);
-        if self.running || self.queued.is_some() || self.preparing {
+        self.feedback(&mut rail);
+        self.check_source(&ctx);
+        if let Some(r) = &mut self.recovery {
+            r.tick(
+                &ctx,
+                &self.doc,
+                &self.path,
+                Instant::now(),
+                &mut self.recovery_error,
+            );
+        }
+        if self.running
+            || self.queued.is_some()
+            || self.audio.as_ref().is_some_and(Audio::previewing)
+            || self.recording() != RecordingState::Idle
+        {
             ctx.request_repaint_after(Duration::from_millis(33))
         }
     }
@@ -736,7 +1074,7 @@ mod tests {
             app.requested = Some(app.draft);
             match modal {
                 "Save changes?" => app.confirm = Some(Replace::New),
-                "Sample banks" => app.banks = Some(vec![]),
+                "Sample banks" => app.browser = Some(SampleBrowser::default()),
                 _ => {
                     app.doc.source.push_str("\ntrack(\"Bass\",note(\"c2\"));");
                     app.preview = Some(Snapshot {
@@ -760,19 +1098,192 @@ mod tests {
             assert!(!h.state().running);
             assert!(h.state().requested.is_none());
             assert!(h.state().dirty && h.state().doc.source.contains("Prism"));
+            h.key_press(Key::Escape);
+            h.run();
+            assert!(!h.state().modal_open());
+            assert!(h.state().dirty && h.state().path.is_none() && h.state().progress.is_none());
         }
     }
     #[test]
-    fn mixer_and_guard() {
-        let app = Studio::new(&egui::Context::default());
+    fn stale_checks_do_not_replace_explicit_results() {
+        let mut app = Studio::new(&egui::Context::default());
+        app.doc.source.push('!');
+        app.source_changed();
+        app.tx
+            .send(Reply::Checked(app.draft - 1, Err("stale".into())))
+            .unwrap();
+        app.poll(&egui::Context::default());
+        assert!(app.diagnostic.is_none());
+        app.explicit = Some(app.draft);
+        app.diagnostic = Some("sample unavailable".into());
+        app.tx.send(Reply::Checked(app.draft, Ok(()))).unwrap();
+        app.poll(&egui::Context::default());
+        assert_eq!(app.diagnostic.unwrap().message, "sample unavailable");
+    }
+    #[test]
+    fn diagnostic_click_selects_without_replacing_score() {
+        let mut app = Studio::new(&egui::Context::default());
+        let score = app.score.clone();
+        app.doc.source = "track(\"Lead\",note(\"c4 d4 e?4 g4\"));".into();
+        app.source_changed();
+        app.check_due = None;
+        app.running = true;
+        app.live_draft = Some(app.draft - 1);
+        app.diagnostic = Some(compile(&app.doc.source).unwrap_err());
+        let msg = app.diagnostic.as_ref().unwrap().message.clone();
         let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
         h.run();
+        h.get_by_label("Playing previous revision");
+        h.get_by_label(&msg).click();
+        h.run();
+        assert_eq!(
+            h.state()
+                .editor_state
+                .last
+                .unwrap()
+                .slice_str(&h.state().doc.source),
+            "e?4"
+        );
+        h.event(egui::Event::Text("eb4".into()));
+        h.run();
+        assert!(h.state().diagnostic.is_none());
+        assert!(h.state().running && Arc::ptr_eq(&score, &h.state().score));
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert!(h.state().doc.source.contains("e?4"));
+    }
+    #[test]
+    fn failed_take_cancels_close_and_dismiss_preserves_other_results() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        app.dirty = true;
+        app.closing = true;
+        app.export_status = Some(Ok("render".into()));
+        app.recovery_error = Some("read only".into());
+        app.finish_take(Err("disk full".into()), &ctx);
+        assert!(app.dirty && !app.closing);
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        for message in [
+            "Take: disk full",
+            "Recovery unavailable: read only",
+            "Exported: render",
+        ] {
+            h.get_by_label(message);
+            h.get_by_label("Dismiss").click();
+            h.run();
+        }
+        assert!(h.state().export_status.is_none());
+    }
+    #[test]
+    fn stopping_before_promotion_keeps_acknowledged_source() {
+        let mut app = Studio::new(&egui::Context::default());
+        app.last_played = Some("old".into());
+        app.pending_source = Some("queued".into());
+        app.requested = Some(app.draft);
+        app.stop();
+        assert!(app.pending_source.is_none());
+        app.restore_played(&egui::Context::default());
+        assert_eq!(app.doc.source, "old");
+    }
+    #[test]
+    fn layout_cache_and_transport_stay_in_sync() {
+        let mut app = Studio::new(&egui::Context::default());
+        app.load_document(Project::new("// λ\ntrack(\"A\",note(\"c4\"));"), None);
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        let layout = |app: &Studio| app.editor_state.layout.as_ref().unwrap().galley.clone();
+        let initial = layout(h.state());
+        let stop = h.get_by_label("Stop").rect();
+        let y = h.ctx.read_response(editing::draft_id()).unwrap().rect.top();
+        h.state_mut().running = true;
+        h.state_mut().progress = Some(100);
+        h.state_mut().path = Some(format!("{}.tide", "λé".repeat(80)).into());
+        h.run();
+        assert_eq!(stop, h.get_by_label("Stop").rect());
+        assert!(Arc::ptr_eq(&initial, &layout(h.state())));
+        let app = h.state_mut();
+        app.doc.source = app.doc.source.replace("c4", "?4");
+        app.source_changed();
+        app.diagnostic = Some(compile(&app.doc.source).unwrap_err());
+        h.run();
+        assert_eq!(
+            h.ctx.read_response(editing::draft_id()).unwrap().rect.top(),
+            y
+        );
+        assert!(layout(h.state()).text().contains("?4"));
+        assert_eq!(h.state().editor_state.line_starts, [0, 5]);
+        h.state_mut().editor_state.font = 22.;
+        h.run();
+        assert!(layout(h.state()).size().y > initial.size().y);
+        h.ctx
+            .style_mut_of(h.ctx.theme(), |s| s.spacing.item_spacing.x = 11.);
+        h.run();
+        assert_eq!(
+            h.state()
+                .editor_state
+                .layout
+                .as_ref()
+                .unwrap()
+                .style
+                .spacing
+                .item_spacing
+                .x,
+            11.
+        );
+        h.ctx.set_pixels_per_point(1.5);
+        h.run();
+        assert_eq!(h.state().editor_state.layout.as_ref().unwrap().scale, 1.5);
+    }
+    #[test]
+    fn hidden_draft_retains_selection_loop_and_undo() {
+        let mut app = Studio::new(&egui::Context::default());
+        app.selection = Some(0..1);
+        app.loop_enabled = true;
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        let ctx = h.ctx.clone();
+        let before = h.state().doc.source.clone();
+        h.state_mut().replace_selection(&ctx, "// λ");
+        h.run();
+        h.state_mut().open_search(&ctx, true);
+        h.run();
+        for view in [Workspace::Score, Workspace::Mix, Workspace::Arrangement] {
+            h.state_mut().toggle_workspace(view);
+            h.run();
+            if !view.editor() {
+                assert!(!h.state().search_focused(&ctx));
+            }
+            assert!(h.state().dirty && h.state().loop_enabled);
+            assert_eq!(h.state().selection, Some(0..1));
+            assert_eq!(h.state().selected_track.as_deref(), Some("Glass"));
+        }
+        h.state_mut().toggle_workspace(Workspace::Arrangement);
+        h.run();
+        h.get_by_label("Replace all");
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(h.state().doc.source, before);
+    }
+    #[test]
+    fn mixer_and_guard() {
+        let mut app = Studio::new(&egui::Context::default());
+        app.set_root(Some("samples".into()));
+        app.set_root(Some("samples".into()));
+        assert_eq!(app.draft, 2);
+        assert!(!app.dirty);
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        assert!(!h.state().dirty);
         h.get_all_by_label("M").next().unwrap().click();
         h.run();
         assert!(h.state().doc.mix["Glass"].mute);
         h.get_all_by_label("S").next().unwrap().click();
         h.run();
         assert!(h.state().doc.mix["Glass"].solo);
+        assert_eq!(h.state().draft, 2);
         h.get_by_label("File").click();
         h.run();
         h.get_by_label("New").click();
