@@ -77,9 +77,14 @@ impl Studio {
     }
     pub(super) fn mixer(&mut self, ui: &mut Ui) {
         let vertical = self.workspace == Workspace::Mix;
+        let tracks = self.score.tracks.len();
         ui.horizontal(|ui| {
             ui.heading("Mixer");
-            ui.weak(format!("{} tracks", self.score.tracks.len()));
+            ui.weak(if tracks == 1 {
+                "1 track".into()
+            } else {
+                format!("{tracks} tracks")
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.expand_button(ui, Workspace::Mix)
             });
@@ -92,9 +97,12 @@ impl Studio {
             ScrollArea::vertical()
                 .id_salt("strip-height")
                 .show(ui, |ui| {
-                    let h = ui.available_height().max(224.);
+                    let h = ui.available_height().max(244.);
+                    let w = (ui.available_width() / (tracks + 1) as f32)
+                        .floor()
+                        .clamp(104., 200.);
                     ui.horizontal_top(|ui| {
-                        let size = vec2(96., h);
+                        let size = vec2(w, h);
                         changed |= self.channel(ui, None, solo, true, size);
                         ScrollArea::horizontal()
                             .id_salt("strips")
@@ -109,14 +117,22 @@ impl Studio {
                     });
                 });
         } else {
-            changed |= self.channel(ui, None, solo, false, vec2(ui.available_width(), 74.));
+            let height = (ui.available_height() / (tracks + 1) as f32)
+                .floor()
+                .clamp(54., 68.);
+            changed |= self.channel(ui, None, solo, false, vec2(ui.available_width(), height));
             ScrollArea::vertical()
                 .id_salt("mix")
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
                     for i in 0..self.score.tracks.len() {
-                        changed |=
-                            self.channel(ui, Some(i), solo, false, vec2(ui.available_width(), 74.));
+                        changed |= self.channel(
+                            ui,
+                            Some(i),
+                            solo,
+                            false,
+                            vec2(ui.available_width(), height),
+                        );
                     }
                 });
         }
@@ -146,14 +162,9 @@ impl Studio {
         let meter = self.meters[index.map_or(0, |i| i + 1)];
         let tint = index.map_or(TEXT, accent);
         let p = ui.painter().clone();
-        let bg = if selected {
-            CONTROL
-        } else if index.is_none() {
-            RAIL
-        } else {
-            PANEL
-        };
-        p.rect_filled(rect, 2., bg);
+        if selected || index.is_none() {
+            p.rect_filled(rect, 0., if selected { CONTROL } else { RAIL });
+        }
         let w = size.x;
         let h = size.y;
         let slot = |x, y, w, h| Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h));
@@ -164,6 +175,21 @@ impl Studio {
             p.rect_filled(slot(0., 0., 3., h), 0., tint);
             p.hline(rect.x_range(), rect.bottom() - 1., Stroke::new(1., LINE));
         }
+        let inset = (h - 54.) * 0.25;
+        if !vertical {
+            ui.spacing_mut().interact_size.y = 22.;
+            ui.spacing_mut().button_padding.y = 2.;
+        }
+        let title = if vertical {
+            slot(4., 5., w - 8., 26.)
+        } else {
+            slot(
+                10.,
+                inset,
+                w - 82. - if meter.over() { 36. } else { 0. },
+                24.,
+            )
+        };
         let mut clicked = false;
         let mut changed = false;
         let mut hint = None;
@@ -176,22 +202,16 @@ impl Studio {
             } else {
                 ""
             };
-            let label = if vertical {
-                slot(2., 5., w - 4., 26.)
+            let label = RichText::new(format!("{:02}  {name}", i + 1))
+                .color(tint)
+                .strong();
+            let button = if vertical {
+                Button::new(label)
             } else {
-                slot(6., 2., w - 80., 26.)
+                Button::new((label, egui::Atom::grow()))
             };
             let r = ui
-                .put(
-                    label,
-                    Button::new(
-                        RichText::new(format!("{:02}  {name}", i + 1))
-                            .color(tint)
-                            .strong(),
-                    )
-                    .frame(false)
-                    .truncate(),
-                )
+                .put(title, button.frame(false).truncate())
                 .on_hover_ui(|ui| {
                     ui.label(name);
                     if !state.is_empty() {
@@ -210,14 +230,14 @@ impl Studio {
             .enumerate()
             {
                 let r = if vertical {
-                    slot(12. + 38. * j as f32, 34., 34., 26.)
+                    slot(w / 2. - 36. + 38. * j as f32, 34., 34., 28.)
                 } else {
-                    slot(w - 68. + 33. * j as f32, 2., 30., 26.)
+                    slot(w - 66. + 32. * j as f32, inset + 1., 28., 22.)
                 };
                 let button = if *value {
                     Button::new(RichText::new(key).strong().color(BG)).fill(color)
                 } else {
-                    Button::new(key).stroke(Stroke::new(1., MUTED))
+                    Button::new(key).fill(if selected { RAIL } else { CONTROL })
                 };
                 let response = ui.put(r, button).on_hover_text(help);
                 if response.hovered() || response.has_focus() {
@@ -230,36 +250,38 @@ impl Studio {
             }
             &mut f.gain
         } else {
-            ui.put(
-                slot(6., 4., w - 12., 24.),
-                egui::Label::new(RichText::new("Master").strong()),
-            );
+            let text = RichText::new("Master").strong();
+            if vertical {
+                ui.put(title, egui::Label::new(text));
+            } else {
+                column_label(ui, title, text);
+            }
             &mut self.doc.master
         };
         let (slider, value, level) = if vertical {
             (
-                slot(22., 68., 32., h - 112.),
-                slot(22., h - 35., 52., 28.),
-                slot(65., 68., 6., h - 112.),
+                slot(w / 2. - 30., 84., 32., h - 132.),
+                slot(w / 2. - 28., h - 36., 56., 28.),
+                slot(w / 2. + 16., 84., 8., h - 132.),
             )
         } else {
             (
-                slot(10., 30., w - 76., 26.),
-                slot(w - 58., 30., 54., 26.),
-                slot(10., 60., w - 16., 6.),
+                slot(10., 24. + 2. * inset, w - 84., 24.),
+                slot(w - 66., 26. + 2. * inset, 60., 24.),
+                slot(10., h - 7. - inset, w - 84., 4.),
             )
         };
         if meter.over() {
             let at = if vertical {
-                pos2(rect.right() - 5., rect.bottom() - 40.)
+                rect.min + vec2(w / 2., 73.)
             } else {
-                pos2(rect.right() - 7., rect.bottom() - 2.)
+                rect.min + vec2(w - 88., inset + 12.)
             };
             p.text(
                 at,
-                egui::Align2::RIGHT_BOTTOM,
+                egui::Align2::CENTER_CENTER,
                 "OVER",
-                egui::FontId::monospace(11.),
+                egui::FontId::monospace(12.),
                 RED,
             );
         }
@@ -297,6 +319,9 @@ impl Studio {
                 slider.top()..=slider.top() + 5.,
                 Stroke::new(2., TEXT),
             );
+        }
+        if selected {
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = RAIL;
         }
         let numeric = ui
             .put(

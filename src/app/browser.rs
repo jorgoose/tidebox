@@ -2,6 +2,11 @@ use super::*;
 use samples::{Bank, Origin};
 use tidebox::engine::PreviewVoice;
 
+fn cell(ui: &mut Ui, width: f32, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.), egui::Sense::hover());
+    column_label(ui, rect, text)
+}
+
 #[derive(Default)]
 pub(super) struct SampleBrowser {
     banks: Vec<Bank>,
@@ -229,8 +234,7 @@ impl Studio {
                 .as_ref()
                 .map_or("No local root".into(), |p| p.display().to_string());
             ui.horizontal(|ui| {
-                ui.add_sized([416., 28.], egui::Label::new(&path).truncate())
-                    .on_hover_text(&path);
+                cell(ui, 452., &path).on_hover_text(&path);
                 if ui.button("Choose root…").clicked()
                     && let Some(p) = rfd::FileDialog::new().pick_folder()
                 {
@@ -286,7 +290,7 @@ impl Studio {
                                                 [148., 28.],
                                                 egui::Button::selectable(
                                                     b.selected == i,
-                                                    &bank.name,
+                                                    (&bank.name, egui::Atom::grow()),
                                                 )
                                                 .truncate(),
                                             )
@@ -320,17 +324,13 @@ impl Studio {
                             }
                             return;
                         };
-                        ui.add_sized(
-                            [460., 28.],
-                            egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "{}  ·  {} samples",
-                                    bank.name,
-                                    bank.entries.len()
-                                ))
+                        let count = bank.entries.len();
+                        let unit = if count == 1 { "sample" } else { "samples" };
+                        cell(
+                            ui,
+                            460.,
+                            egui::RichText::new(format!("{}  ·  {count} {unit}", bank.name))
                                 .strong(),
-                            )
-                            .truncate(),
                         )
                         .on_hover_text(&bank.name);
                         if let Some(e) = &bank.problem {
@@ -354,16 +354,17 @@ impl Studio {
                                         let reason =
                                             row.unavailable.as_ref().or(bank.problem.as_ref());
                                         let label = if let Some(e) = reason {
-                                            egui::RichText::new(format!("{e} · {}", row.filename))
+                                            egui::RichText::new(format!("{}  ·  {e}", row.filename))
                                                 .color(RED)
                                         } else {
                                             egui::RichText::new(&row.filename)
                                         };
-                                        ui.add_sized(
-                                            [244., 28.],
-                                            egui::Label::new(label).truncate(),
-                                        )
-                                        .on_hover_text(&row.filename);
+                                        cell(ui, 244., label).on_hover_ui(|ui| {
+                                            ui.label(&row.filename);
+                                            if let Some(e) = reason {
+                                                ui.colored_label(RED, e);
+                                            }
+                                        });
                                         ui.add_enabled_ui(reason.is_none(), |ui| {
                                             if ui.button("Audition").clicked() {
                                                 action = Some((i, true));
@@ -401,28 +402,27 @@ impl Studio {
                 } else {
                     format!("{state}  {filename}")
                 };
-                ui.add_sized(
-                    [570., 28.],
-                    egui::Label::new(egui::RichText::new(&line).color(if b.error.is_some() {
-                        RED
-                    } else {
-                        TEAL
-                    }))
-                    .truncate(),
+                cell(
+                    ui,
+                    570.,
+                    egui::RichText::new(&line).color(if b.error.is_some() { RED } else { TEAL }),
                 )
                 .on_hover_text(&line);
                 if playing || b.loading {
                     stop |= ui.button("Stop preview").clicked();
                 }
             });
-            ui.small(format!("{}{}", samples::ORIGIN, samples::REV));
-            ui.hyperlink_to(
-                "Dirt-Samples · check rights before using",
-                format!(
-                    "https://github.com/tidalcycles/Dirt-Samples/tree/{}",
-                    samples::REV
-                ),
-            );
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(
+                    format!("Dirt-Samples · {}", &samples::REV[..8]),
+                    format!(
+                        "https://github.com/tidalcycles/Dirt-Samples/tree/{}",
+                        samples::REV
+                    ),
+                )
+                .on_hover_text(format!("{}{}", samples::ORIGIN, samples::REV));
+                ui.weak("Check sample rights before use or distribution.");
+            });
             footer(ui, |ui| {
                 close = ui.add(primary("Close")).clicked();
                 let enabled = matches!(&b.needed,Some(Ok(s)) if !s.is_empty()) && !b.fetching;

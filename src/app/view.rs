@@ -50,7 +50,7 @@ impl Studio {
         let title = ui
             .horizontal(|ui| {
                 let title = ui.heading("Score");
-                ui.weak("Rhai");
+                ui.add_space(8.);
                 self.edit_menu(ui);
                 if ui.button("Find").clicked() {
                     self.open_search(ui.ctx(), false);
@@ -65,14 +65,18 @@ impl Studio {
             })
             .inner;
         ui.separator();
+        self.search_strip(ui);
+        ui.add_space(4.);
+        let mut bar = ui.available_rect_before_wrap();
+        bar.set_top(bar.bottom() - 28.);
+        ui.painter()
+            .hline(bar.x_range(), bar.top(), Stroke::new(1., RAIL));
         let error = self
             .error
             .as_deref()
             .or_else(|| self.diagnostic.as_ref().map(|d| d.message.as_str()));
         let (row, col) = self.editor_state.position();
         let jump = self.error_span().is_some();
-        let (bar, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 28.), egui::Sense::hover());
         let mut feedback = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(bar)
@@ -107,6 +111,8 @@ impl Studio {
                 .add(egui::Label::new(&self.message).truncate())
                 .on_hover_text(&self.message);
         } else {
+            feedback.weak("Rhai");
+            feedback.separator();
             feedback.weak(format!("Ln {row}, Col {col}"));
             if self
                 .requested
@@ -116,8 +122,6 @@ impl Studio {
                 feedback.colored_label(GOLD, "Ctrl+Enter to apply");
             }
         }
-        self.search_strip(ui);
-        ui.add_space(5.);
         let id = editing::draft_id();
         let mut area = egui::ScrollArea::both()
             .id_salt("code")
@@ -129,6 +133,7 @@ impl Studio {
         let font = FontId::monospace(self.editor_state.font);
         let height = ui.fonts_mut(|f| f.row_height(&font));
         let mut body = ui.available_rect_before_wrap();
+        body.set_bottom(bar.top() - 4.);
         let mut gutter = body;
         gutter.set_width(
             22. + (self.editor_state.line_starts.len().ilog10() + 1).max(3) as f32

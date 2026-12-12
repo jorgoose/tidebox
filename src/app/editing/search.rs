@@ -36,7 +36,7 @@ impl Studio {
         }
         let selection = char_range(self.selection());
         let mut action = Action::None;
-        let narrow = ui.available_width() < 650.;
+        let narrow = ui.available_width() < 740.;
         let mut has_matches = false;
         let replace_row =
             |ui: &mut Ui, search: &mut Search, has_matches: bool, action: &mut Action| {
@@ -75,7 +75,16 @@ impl Studio {
                 self.doc.source.matches(&search.query).count()
             };
             has_matches = count != 0;
-            ui.weak(count.to_string()).on_hover_text("Matches");
+            let total = match count {
+                0 if search.query.is_empty() => String::new(),
+                0 => "No matches".into(),
+                1 => "1 match".into(),
+                n => format!("{n} matches"),
+            };
+            ui.add_sized(
+                [96., 28.],
+                egui::Label::new(egui::RichText::new(total).color(MUTED)).truncate(),
+            );
             if ui
                 .add_enabled(has_matches, egui::Button::new("Prev"))
                 .on_hover_text("Previous match (Shift+F3 / Shift+Enter)")

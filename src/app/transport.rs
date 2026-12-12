@@ -10,6 +10,29 @@ enum Notice {
     Xrun,
 }
 
+// Let egui lay out the icon and text as one centered, named button.
+fn transport_button(
+    ui: &mut Ui,
+    rect: Rect,
+    label: RichText,
+    fill: Option<Color32>,
+    icon: impl FnOnce(&egui::Painter, egui::Pos2),
+) -> egui::Response {
+    let id = egui::IdSalt::new("transport-icon");
+    let mut button = Button::new((egui::Atom::custom(id, [12., 12.]), label)).min_size(rect.size());
+    if let Some(color) = fill {
+        button = button.fill(color);
+    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+    ));
+    let output = button.atom_ui(&mut child);
+    if let Some(slot) = output.rect(id) {
+        icon(child.painter(), slot.center());
+    }
+    output.response
+}
+
 impl Studio {
     pub(super) fn hint(&mut self, r: &egui::Response, text: &'static str) {
         if r.hovered() || r.has_focus() {
@@ -19,9 +42,9 @@ impl Studio {
     pub(super) fn top(&mut self, ui: &mut Ui) {
         let bounds = ui.max_rect().shrink2(vec2(12., 0.));
         let y = bounds.center().y;
-        let project = 212. + (bounds.width() - 1096.).max(0.) * 0.5;
-        let gap = (bounds.width() - project - 648.) / 3.;
-        let start = bounds.left() + project + gap;
+        // Center the transport as a unit, reserving room for both edge groups.
+        let start = bounds.center().x - 247.;
+        let project = start - bounds.left() - 16.;
         let slot = |x, w, h| Rect::from_center_size(pos2(x + w / 2., y), vec2(w, h));
         let left = bounds.left();
         let p = ui.painter().clone();
@@ -62,40 +85,38 @@ impl Studio {
         } else {
             "Play"
         };
-        let r = ui.put(
-            slot(start, 84., 34.),
-            Button::new(RichText::new(play).strong().color(BG)).fill(TEAL),
+        let r = transport_button(
+            ui,
+            slot(start, 84., 42.),
+            RichText::new(play).strong().color(BG),
+            Some(TEAL),
+            |p, c| {
+                p.add(Shape::convex_polygon(
+                    vec![c + vec2(-4., -6.), c + vec2(5., 0.), c + vec2(-4., 6.)],
+                    BG,
+                    Stroke::NONE,
+                ));
+            },
         );
-        let c = r.rect.left_center() + vec2(13., 0.);
-        p.add(Shape::convex_polygon(
-            vec![c + vec2(-4., -6.), c + vec2(5., 0.), c + vec2(-4., 6.)],
-            BG,
-            Stroke::NONE,
-        ));
         self.hint(&r, "Ctrl+Enter  Play the draft or apply at the next cycle");
         if r.clicked() {
             self.play(ui.ctx());
         }
-        let stop = ui.put(slot(start + 90., 74., 34.), Button::new("Stop"));
-        p.rect_filled(
-            Rect::from_center_size(stop.rect.left_center() + vec2(12., 0.), vec2(9., 9.)),
-            1.,
-            TEXT,
+        let stop = transport_button(
+            ui,
+            slot(start + 90., 76., 42.),
+            RichText::new("Stop"),
+            None,
+            |p, c| {
+                p.rect_filled(Rect::from_center_size(c, vec2(10., 10.)), 1., TEXT);
+            },
         );
         self.hint(&stop, "Ctrl+.  Stop playback, preview and recording");
         if stop.clicked() {
             self.stop();
         }
-        let record = slot(start + 170., 100., 42.);
-        self.record_button(ui, record);
-        for rect in [r.rect, stop.rect, record] {
-            p.hline(
-                rect.left() + 4. ..=rect.right() - 4.,
-                rect.top() + 0.5,
-                Stroke::new(1., Color32::from_white_alpha(45)),
-            );
-        }
-        let clock = slot(start + 270. + gap, 198., 48.);
+        self.record_button(ui, slot(start + 172., 108., 42.));
+        let clock = slot(start + 296., 198., 48.);
         p.rect_filled(clock, 4., WELL);
         let position = self.playhead();
         for (x, title, value) in [
@@ -146,14 +167,14 @@ impl Studio {
             );
         }
         let samples = ui.put(
-            slot(bounds.right() - 180., 84., 34.),
+            slot(bounds.right() - 192., 92., 42.),
             Button::new("Samples"),
         );
         self.hint(&samples, "Browse, audition and insert samples");
         if samples.clicked() {
             self.refresh_browser();
         }
-        let export = slot(bounds.right() - 88., 88., 34.);
+        let export = slot(bounds.right() - 92., 92., 42.);
         if let Some(percent) = self.progress {
             ui.put(
                 export,
@@ -183,22 +204,22 @@ impl Studio {
             child.disable();
         }
         let active = state != RecordingState::Idle;
-        let mut button = Button::new(RichText::new(label).color(if active { BG } else { TEXT }));
-        if active {
-            button = button.fill(RED);
-        }
-        let r = child.put(rect, button).on_hover_ui(|ui| {
+        let r = transport_button(
+            &mut child,
+            rect,
+            RichText::new(label).color(if active { BG } else { TEXT }),
+            active.then_some(RED),
+            |p, c| {
+                p.circle_filled(c, 5., if active { BG } else { RED });
+            },
+        )
+        .on_hover_ui(|ui| {
             if let (Some(path), Some(audio)) = (&self.take_path, &self.audio) {
                 ui.label(format!("{} · {} Hz stereo", path.display(), audio.rate));
             } else {
                 ui.label("Record live stereo output to a new WAV");
             }
         });
-        ui.painter().circle_filled(
-            rect.left_center() + vec2(11., 0.),
-            5.,
-            if active { BG } else { RED },
-        );
         self.hint(
             &r,
             if active {

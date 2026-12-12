@@ -39,18 +39,21 @@ impl Studio {
         let mut rewind = false;
         ui.horizontal(|ui| {
             ui.heading("Arrangement");
+            let unit = if cycles == 1 { "cycle" } else { "cycles" };
             ui.weak(format!(
-                "{cycles} cycles  /  {:.1} s",
+                "{cycles} {unit}  ·  {:.1} s",
                 cycles as f64 * 240. / self.score.bpm
             ));
-            ui.separator();
+            ui.add_space(12.);
+            let zoom_label = ui.weak("Zoom");
             ui.spacing_mut().slider_width = 92.;
-            let zoom = ui.add(
-                egui::Slider::new(&mut self.zoom, 0.25..=4.)
-                    .text("Zoom")
-                    .logarithmic(true)
-                    .show_value(false),
-            );
+            let zoom = ui
+                .add(
+                    egui::Slider::new(&mut self.zoom, 0.25..=4.)
+                        .logarithmic(true)
+                        .show_value(false),
+                )
+                .labelled_by(zoom_label.id);
             self.hint(&zoom, "Zoom the cycle grid · 0.25× to 4×");
             if ui.button("Return to start").clicked() {
                 self.loop_enabled = false;
@@ -60,16 +63,16 @@ impl Studio {
                     self.audition(ui.ctx(), 0);
                 }
             }
-            ui.separator();
+            ui.add_space(12.);
             let range = self.selection.as_ref().map_or_else(
-                || "—".into(),
-                |r| format!("{:02}–{:02}", r.start + 1, r.end),
+                || egui::RichText::new("Drag ruler to select").color(MUTED),
+                |r| {
+                    egui::RichText::new(format!("Cycles {:02}–{:02}", r.start + 1, r.end))
+                        .color(TEAL)
+                },
             );
-            ui.add_sized(
-                [88., 26.],
-                egui::Label::new(egui::RichText::new(range).monospace()),
-            )
-            .on_hover_text("Drag the ruler to select cycles");
+            ui.add_sized([128., 28.], egui::Label::new(range))
+                .on_hover_text("Drag the ruler to select cycles");
             ui.add_enabled_ui(self.selection.is_some(), |ui| {
                 if ui.toggle_value(&mut self.loop_enabled, "Loop").changed() {
                     self.publish_loop();
@@ -151,22 +154,10 @@ impl Studio {
             let paint = ui.painter().with_clip_rect(body);
             let header = ui.painter().with_clip_rect(head);
             let gutter = ui.painter().with_clip_rect(labels);
-            paint.rect_filled(body, 0., BG);
-            header.rect_filled(head, 0., RAIL);
-            ui.painter()
-                .rect_filled(Rect::from_min_max(viewport.min, body.min), 0., RAIL);
-            ui.painter().text(
-                viewport.min + vec2(8., 14.),
-                Align2::LEFT_CENTER,
-                "TRACK",
-                FontId::proportional(12.),
-                MUTED,
-            );
-            let mut step = 1;
-            while width * (step as f32) < 40. {
-                step *= 2;
-            }
-            for i in left as usize..right.ceil() as usize {
+            // Keep each clip space contiguous: interleaving the grid and ruler
+            // forces a new scissor and draw call for practically every beat.
+            let columns = left as usize..right.ceil() as usize;
+            for i in columns.clone() {
                 let xx = x + i as f32 * width;
                 if i % 8 >= 4 {
                     paint.rect_filled(
@@ -176,25 +167,10 @@ impl Studio {
                     );
                 }
                 paint.vline(xx, body.y_range(), Stroke::new(1., LINE));
-                header.vline(xx, head.y_range(), Stroke::new(1., LINE));
-                if i % step == 0 {
-                    header.text(
-                        pos2(xx + 5., head.center().y),
-                        Align2::LEFT_CENTER,
-                        format!("{:02}", i + 1),
-                        FontId::monospace(13.),
-                        TEXT,
-                    );
-                }
                 if width >= 32. {
                     for j in 1..4 {
                         let beat = xx + width * j as f32 / 4.;
                         paint.vline(beat, body.y_range(), Stroke::new(1., RAIL));
-                        header.vline(
-                            beat,
-                            head.bottom() - 5. ..=head.bottom(),
-                            Stroke::new(1., MUTED),
-                        );
                     }
                 }
             }
@@ -220,15 +196,6 @@ impl Studio {
                 let tr = &self.score.tracks[i];
                 let top = y + i as f32 * LANE;
                 let f = self.doc.mix[&tr.name];
-                let state = if f.mute {
-                    "M"
-                } else if solo && !f.solo {
-                    "Off"
-                } else if f.solo {
-                    "S"
-                } else {
-                    ""
-                };
                 let tint = accent(i);
                 let ink = if f.mute || solo && !f.solo {
                     tint.gamma_multiply(0.35)
@@ -285,13 +252,66 @@ impl Studio {
                         pos2(a + 1., top + 6. + (2 - row) as f32 * 6.),
                         vec2((b - a - 3.).max(1.), 6.),
                     );
-                    paint.rect_filled(bar, 2., ink);
+                    // Sub-beat ticks narrower than the corner diameter are straight.
+                    paint.rect_filled(bar, if bar.width() < 4. { 0. } else { 2. }, ink);
                     if let Some(pitch) = e.pitch
                         && hover.is_some_and(|p| bar.expand(1.).contains(p))
                     {
                         pitches.push(pitch_label(pitch));
                     }
                 }
+            }
+            header.rect_filled(head, 0., RAIL);
+            let mut step = 1;
+            while width * (step as f32) < 40. {
+                step *= 2;
+            }
+            for i in columns {
+                let xx = x + i as f32 * width;
+                header.vline(xx, head.y_range(), Stroke::new(1., LINE));
+                if i % step == 0 {
+                    header.text(
+                        pos2(xx + 5., head.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{:02}", i + 1),
+                        FontId::monospace(13.),
+                        TEXT,
+                    );
+                }
+                if width >= 32. {
+                    for j in 1..4 {
+                        header.vline(
+                            xx + width * j as f32 / 4.,
+                            head.bottom() - 5. ..=head.bottom(),
+                            Stroke::new(1., MUTED),
+                        );
+                    }
+                }
+            }
+            ui.painter()
+                .rect_filled(Rect::from_min_max(viewport.min, body.min), 0., RAIL);
+            ui.painter().text(
+                viewport.min + vec2(8., 14.),
+                Align2::LEFT_CENTER,
+                "Track",
+                FontId::proportional(13.),
+                MUTED,
+            );
+            for i in first..last {
+                let tr = &self.score.tracks[i];
+                let top = y + i as f32 * LANE;
+                let f = self.doc.mix[&tr.name];
+                let state = if f.mute {
+                    "M"
+                } else if solo && !f.solo {
+                    "Off"
+                } else if f.solo {
+                    "S"
+                } else {
+                    ""
+                };
+                let tint = accent(i);
+                let selected = self.selected_track.as_ref() == Some(&tr.name);
                 let label = Rect::from_min_size(pos2(labels.left(), top), vec2(GUTTER, LANE - 1.));
                 gutter.rect_filled(label, 0., if selected { CONTROL } else { PANEL });
                 gutter.rect_filled(
@@ -310,11 +330,18 @@ impl Studio {
                         GOLD,
                     );
                 }
-                gutter.with_clip_rect(clip).text(
-                    label.left_center() + vec2(8., 0.),
-                    Align2::LEFT_CENTER,
+                let mut job = egui::text::LayoutJob::simple(
                     format!("{:02}  {}", i + 1, tr.name),
                     FontId::proportional(14.),
+                    tint,
+                    clip.width() - 16.,
+                );
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let text = gutter.layout_job(job);
+                gutter.galley(
+                    label.left_center() + vec2(8., -text.size().y / 2.),
+                    text,
                     tint,
                 );
                 if ui
@@ -359,12 +386,15 @@ impl Studio {
                 );
             }
             let cursor = x + width * self.playhead();
+            if !head.x_range().contains(cursor) {
+                return;
+            }
             overlay.vline(
                 cursor,
                 head.top() + 3. ..=body.bottom(),
                 Stroke::new(2., GOLD),
             );
-            overlay.add(egui::Shape::convex_polygon(
+            ui.painter().add(egui::Shape::convex_polygon(
                 vec![
                     pos2(cursor - 6., head.top()),
                     pos2(cursor + 6., head.top()),

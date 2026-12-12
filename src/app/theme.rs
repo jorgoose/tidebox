@@ -78,7 +78,7 @@ pub(super) fn install(ctx: &egui::Context) {
             (TextStyle::Body, 14.),
             (TextStyle::Button, 14.),
             (TextStyle::Small, 12.),
-            (TextStyle::Heading, 16.),
+            (TextStyle::Heading, 18.),
         ] {
             s.text_styles.insert(style, FontId::proportional(size));
         }

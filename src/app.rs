@@ -143,6 +143,19 @@ fn modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
 fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).strong().color(BG)).fill(TEAL)
 }
+// add_sized/put center short labels; reserve the column even when its text is short.
+fn column_label(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    )
+    .add(egui::Label::new(text).truncate())
+}
 fn footer(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
     ui.add_space(4.);
     ui.separator();
@@ -225,7 +238,10 @@ impl Studio {
     fn expand_button(&mut self, ui: &mut Ui, target: Workspace) {
         let restore = self.workspace == target;
         if ui
-            .button(if restore { "Restore" } else { "Expand" })
+            .add(
+                egui::Button::new(if restore { "Restore" } else { "Expand" })
+                    .frame_when_inactive(false),
+            )
             .on_hover_text(if restore {
                 "Restore Split view".into()
             } else {
@@ -709,12 +725,22 @@ impl Studio {
                         self.replace(action, &ctx)
                     }
                 }
+                ui.separator();
                 for (label, as_new) in [("Save", false), ("Save As…", true)] {
-                    if ui.button(label).clicked() {
+                    let button = egui::Button::new(label);
+                    if ui
+                        .add(if as_new {
+                            button
+                        } else {
+                            button.shortcut_text("Ctrl+S")
+                        })
+                        .clicked()
+                    {
                         ui.close();
                         self.save(as_new, &ctx);
                     }
                 }
+                ui.separator();
                 let can_restore = self
                     .last_played
                     .as_ref()
@@ -853,22 +879,25 @@ impl Studio {
                 ui.set_min_height(240.);
                 match self.reference {
                 0=>{
-                ui.label("Four beats per cycle · 20–400 BPM · 1–1024 cycles");
-                ui.monospace(
-                    r#"setcpm(30); length(4);
+                ui.weak("Four beats per cycle · 20–400 BPM · 1–1024 cycles");
+                ui.code(r#"setcpm(30); length(4);
 let p = n("0 2 -1").scale("C3:minor");
-track("Part", arrange([2,p], [2,p.rev()]));
-stack([p,q])   silence()   note("c4 db4 67")
+track("Part", arrange([2,p], [2,p.rev()]));"#);
+                ui.add_space(6.);
+                ui.strong("Voices and layers");
+                ui.monospace(r#"stack([p,q])   silence()   note("c4 db4 67")
 s("sine triangle saw square supersaw noise")
-s("bd:1 hh")   .s("arpy")   .n(2)   .note("a3")
-~ rest    [a b] divide    [a,b] layer    <a b> alternate
+s("bd:1 hh")   .s("arpy")   .n(2)   .note("a3")"#);
+                ui.add_space(6.);
+                ui.strong("Rhythm and scales");
+                ui.monospace(r#"~ rest    [a b] divide    [a,b] layer    <a b> alternate
 *3 subdivide    !2 repeat    @3 weight    x(3,8,1) Euclid
 .fast(2) .slow(2) .ply(3) .mask("1 0") .struct("x ~ x")
 major minor dorian phrygian mixolydian pentatonic chromatic"#);
                 }
                 1=>{
                     ui.label("Mute overrides solo. Select a lane or strip, then Alt+M / Alt+S.");
-                    ui.label("Samples → choose a root → Audition or Insert a zero-based bank index. Only Fetch downloads files.");
+                    ui.label("In Samples, choose a root. Audition plays a sample; Insert adds its zero-based bank index. Only Fetch downloads files.");
                     ui.monospace(r#"s("bd:1 hh")   .s("arpy")   .n(2)   .note("a3")
 .gain("0.2 0.4") .pan(0.5) .legato(1) .speed(-1)
 .attack(0.01) .decay(0.1) .sustain(0.6) .release(0.3)
@@ -876,14 +905,26 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                     ui.label("Record arms a new WAV. End take keeps playing. Browser preview is not recorded. Export renders the full draft.");
                 }
                 _=>{
-                    for text in [
-                        "Ctrl+Enter play / apply · Ctrl+. stop and end take · Ctrl+S save",
-                        "Ctrl+/ comment · Ctrl+D duplicate · Alt+Up/Down move · Enter indent",
-                        "Ctrl+F/H find/replace · Shift+F3/F3 previous/next · Esc close",
-                        "Ctrl++/−/0 editor size · Alt+M/S mute/solo selected track",
-                        "Ruler: click to audition, drag to select cycles, then Loop. Clear releases the loop.",
-                        "File → Restore last played source replaces the draft. Undo to reverse."
-                    ] {ui.label(text);}
+                    egui::Grid::new("shortcuts").num_columns(2).spacing([24., 6.]).show(ui, |ui| {
+                        for (keys, action) in [
+                            ("Ctrl+Enter", "Play or apply changes"),
+                            ("Ctrl+.", "Stop playback and end the take"),
+                            ("Ctrl+S", "Save project"),
+                            ("Ctrl+/  ·  Ctrl+D", "Toggle comment  ·  Duplicate"),
+                            ("Alt+Up / Down  ·  Enter", "Move lines  ·  Indent"),
+                            ("Ctrl+F / H  ·  Esc", "Find / replace  ·  Close"),
+                            ("Shift+F3 / F3", "Previous / next match"),
+                            ("Ctrl++ / − / 0", "Larger / smaller / reset editor text"),
+                            ("Alt+M / S", "Mute / solo selected track"),
+                        ] {
+                            ui.monospace(keys);
+                            ui.label(action);
+                            ui.end_row();
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Ruler: click to audition, drag to select cycles, then Loop. Clear releases the loop.");
+                    ui.label("In File, Restore last played source replaces the draft. Undo to reverse.");
                 }
                 }
             });
@@ -996,6 +1037,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
         let view = self.workspace;
         if matches!(view, Workspace::Split | Workspace::Mix) {
             Panel::bottom("bottom")
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 4)))
                 .resizable(true)
                 .default_size(220.)
                 .size_range(144. ..=(ui.available_height() - 264.).max(144.))
@@ -1003,14 +1045,15 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
         }
         if view == Workspace::Split {
             Panel::right("right")
+                .frame(egui::Frame::NONE.fill(PANEL).inner_margin(8))
                 .resizable(true)
                 .default_size(272.)
                 .size_range(240. ..=(ui.available_width() - 520.).clamp(240., 420.))
                 .show(ui, |ui| self.pane(ui, Workspace::Mix));
         }
-        let mut frame = egui::Frame::central_panel(ui.style());
-        if view.editor() {
-            frame.fill = BG;
+        let mut frame = egui::Frame::NONE.inner_margin(8);
+        if view == Workspace::Mix {
+            frame.fill = PANEL;
         }
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.pane(
@@ -1050,6 +1093,10 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
     }
 }
 impl eframe::App for Studio {
+    // Use the existing framebuffer clear as the score and arrangement canvas.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        BG.to_normalized_gamma_f32()
+    }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.draw(ui)
     }

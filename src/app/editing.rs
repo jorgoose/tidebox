@@ -145,30 +145,42 @@ impl Studio {
     }
     pub(super) fn edit_menu(&mut self, ui: &mut Ui) {
         ui.menu_button("Edit", |ui| {
-            for (label, cmd) in [
-                ("Toggle comment   Ctrl+/", Command::Comment),
-                ("Duplicate   Ctrl+D", Command::Duplicate),
-                ("Move up   Alt+Up", Command::Up),
-                ("Move down   Alt+Down", Command::Down),
+            for (label, shortcut, cmd) in [
+                ("Toggle comment", "Ctrl+/", Command::Comment),
+                ("Duplicate", "Ctrl+D", Command::Duplicate),
+                ("Move up", "Alt+Up", Command::Up),
+                ("Move down", "Alt+Down", Command::Down),
             ] {
-                if ui.button(label).clicked() {
+                if ui
+                    .add(egui::Button::new(label).shortcut_text(shortcut))
+                    .clicked()
+                {
                     self.command(ui.ctx(), cmd);
                     ui.close();
                 }
             }
             ui.separator();
-            for (label, replace) in [("Find   Ctrl+F", false), ("Replace   Ctrl+H", true)] {
-                if ui.button(label).clicked() {
+            for (label, shortcut, replace) in
+                [("Find", "Ctrl+F", false), ("Replace", "Ctrl+H", true)]
+            {
+                if ui
+                    .add(egui::Button::new(label).shortcut_text(shortcut))
+                    .clicked()
+                {
                     self.open_search(ui.ctx(), replace);
                     ui.close();
                 }
             }
-            for (label, delta) in [
-                ("Larger   Ctrl++", 1),
-                ("Smaller   Ctrl+-", -1),
-                ("Reset size   Ctrl+0", 0),
+            ui.separator();
+            for (label, shortcut, delta) in [
+                ("Larger", "Ctrl++", 1),
+                ("Smaller", "Ctrl+-", -1),
+                ("Reset size", "Ctrl+0", 0),
             ] {
-                if ui.button(label).clicked() {
+                if ui
+                    .add(egui::Button::new(label).shortcut_text(shortcut))
+                    .clicked()
+                {
                     self.zoom_text(delta);
                     ui.close();
                 }
