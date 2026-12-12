@@ -43,7 +43,9 @@ Use **Audition** to monitor a sample without playing the draft. **Insert** repla
 
 ## Export
 
-**Export** renders the current draft once, even without an output device. Check the track list, choose a parent folder and confirm the proposed destination with **Render**. Subsequent takes use `<project>-render-2`, `<project>-render-3` and so on without overwriting earlier takes. `mix.wav` and optional numbered stems are 48 kHz stereo 32-bit float. Stems include track and master levels; muted or solo-excluded lanes are silent. Float files preserve overs. The device output is clamped.
+**Export** defaults to **Full draft**, even without an output device. To export a phrase, drag across the arrangement ruler before opening **Export**, then choose **Selected cycles**. Loop can stay off. The mix and stems match the same slice of a full render: earlier audio is processed but not saved, so late selections take longer to render.
+
+Check the track list, choose a parent folder and confirm the proposed destination with **Render**. Subsequent takes use `<project>-render-2`, `<project>-render-3` and so on without overwriting earlier takes. `mix.wav` and optional numbered stems are 48 kHz stereo 32-bit float. Stems include track and master levels; muted or solo-excluded lanes are silent. Float files preserve overs. The device output is clamped.
 
 Run offline tests with `cargo test --locked --all-targets`.
 

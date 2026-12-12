@@ -180,9 +180,14 @@ impl Studio {
                 export,
                 Label::new(RichText::new(format!("Export {percent}%")).color(GOLD)),
             );
+        } else if self.preview_pending {
+            ui.add_enabled_ui(false, |ui| ui.put(export, Button::new("Reading…")));
         } else {
             let r = ui.put(export, Button::new("Export"));
-            self.hint(&r, "Render the entire draft offline, with optional stems");
+            self.hint(
+                &r,
+                "Render the whole draft or selected cycles, with optional stems",
+            );
             if r.clicked() {
                 self.job(ui.ctx(), Job::Preview);
             }

@@ -7,6 +7,7 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use std::{
     fs::{self, File},
     io::BufWriter,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -62,14 +63,35 @@ impl Snapshot {
         self,
         dir: PathBuf,
         stems: bool,
-        mut progress: impl FnMut(u32),
+        progress: impl FnMut(u32),
     ) -> Result<PathBuf, String> {
-        let total = self.score.frames(RATE);
-        if total > (u32::MAX as u64 - 128) / 8 {
+        let cycles = 0..self.score.cycles as usize;
+        self.bounce_cycles_to(dir, cycles, stems, progress)
+    }
+
+    /// Absolute frame boundaries of a zero-based, half-open export range.
+    pub fn cycle_frames(&self, cycles: Range<usize>) -> Result<Range<u64>, String> {
+        if cycles.is_empty() || cycles.end > self.score.cycles as usize {
+            return Err("Selected cycles are outside this draft".into());
+        }
+        let frame = |i| self.score.frame(crate::pattern::t(i as i64), RATE);
+        let frames = frame(cycles.start)..frame(cycles.end);
+        if frames.end - frames.start > (u32::MAX as u64 - 128) / 8 {
             return Err(
-                "Arrangement exceeds WAV's 4 GiB limit; shorten it or increase tempo".into(),
+                "Export exceeds WAV's 4 GiB limit; select fewer cycles or increase tempo".into(),
             );
         }
+        Ok(frames)
+    }
+
+    pub fn bounce_cycles_to(
+        self,
+        dir: PathBuf,
+        cycles: Range<usize>,
+        stems: bool,
+        mut progress: impl FnMut(u32),
+    ) -> Result<PathBuf, String> {
+        let frames = self.cycle_frames(cycles)?;
         let mut names = vec!["mix.wav".to_owned()];
         if stems {
             for (i, tr) in self.score.tracks.iter().enumerate() {
@@ -105,23 +127,32 @@ impl Snapshot {
             }
             let mut done = 0;
             let mut percent = 0;
-            while done < total {
-                let block = (total - done).min(1024);
-                for _ in 0..block {
-                    let master = renderer.render();
-                    for (w, pair) in writers
-                        .iter_mut()
-                        .zip(std::iter::once(&master).chain(&renderer.parts))
-                    {
-                        w.write_sample(pair[0])?;
-                        w.write_sample(pair[1])?
+            // Run the prefix once: seeking would lose filter, noise and release state.
+            for (end, save) in [(frames.start, false), (frames.end, true)] {
+                while done < end {
+                    let block = (end - done).min(1024);
+                    if save {
+                        for _ in 0..block {
+                            let master = renderer.render();
+                            for (w, pair) in writers
+                                .iter_mut()
+                                .zip(std::iter::once(&master).chain(&renderer.parts))
+                            {
+                                w.write_sample(pair[0])?;
+                                w.write_sample(pair[1])?
+                            }
+                        }
+                    } else {
+                        for _ in 0..block {
+                            renderer.render();
+                        }
                     }
-                }
-                done += block;
-                let next = (done * 100 / total) as u32;
-                if next != percent {
-                    percent = next;
-                    progress(percent)
+                    done += block;
+                    let next = (done * 100 / frames.end).min(99) as u32;
+                    if next != percent {
+                        percent = next;
+                        progress(percent)
+                    }
                 }
             }
             let mut result = Ok(());
@@ -139,6 +170,7 @@ impl Snapshot {
             let _ = fs::remove_dir(&dir);
             return Err(format!("Failed to write {}: {e}", dir.display()));
         }
+        progress(100);
         Ok(dir)
     }
 }

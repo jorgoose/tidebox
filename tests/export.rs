@@ -3,15 +3,16 @@ use tidebox::{
     compile,
     engine::{Mix, Renderer},
     export::Snapshot,
+    pattern::Time,
     samples,
 };
 const SONG: &str = r#"setcpm(30);
 let motif = note("<[c4 eb4 g4] [ab3 c4 f4]>").s("triangle");
 track("Keys", arrange([2, motif], [2, motif.ply(2)]).gain("0.3 0.2"));
 track("Bass", note("<c2 ab1>").s("sine").struct("x ~ x ~").gain(0.35));"#;
-fn wav(dir: &Path, name: &str) -> Vec<f32> {
+fn wav(dir: &Path, name: &str, frames: u64) -> Vec<f32> {
     let mut r = hound::WavReader::open(dir.join(name)).unwrap();
-    assert_eq!(r.duration(), 384000);
+    assert_eq!(u64::from(r.duration()), frames);
     let s = r.spec();
     assert_eq!(
         (
@@ -75,9 +76,9 @@ fn aligned_stems_without_device() {
             .bounce(tmp.path(), true, |p| progress = p)
             .unwrap();
         assert_eq!(progress, 100);
-        let master = wav(&dir, "mix.wav");
-        let a = wav(&dir, "01-Keys.wav");
-        let b = wav(&dir, "02-Bass.wav");
+        let master = wav(&dir, "mix.wav", 384000);
+        let a = wav(&dir, "01-Keys.wav", 384000);
+        let b = wav(&dir, "02-Bass.wav", 384000);
         assert!(master.iter().any(|x| x.abs() > 0.01));
         assert_eq!(a.iter().all(|x| *x == 0.), mute);
         assert_eq!(b.iter().all(|x| *x == 0.), solo);
@@ -95,10 +96,119 @@ fn aligned_stems_without_device() {
         }
         assert_eq!(live.position, 0);
         assert!(snapshot().bounce(tmp.path(), false, |_| {}).is_err());
-        assert_eq!(wav(&dir, "mix.wav"), master);
+        assert_eq!(wav(&dir, "mix.wav", 384000), master);
         if name == "Again" {
             assert_eq!(master, previous)
         }
         previous = master;
     }
+}
+
+fn take(score: &Arc<tidebox::Score>) -> Snapshot {
+    Snapshot {
+        score: score.clone(),
+        mix: Mix::new(),
+        master: 0.8,
+        root: None,
+        name: "Excerpt".into(),
+    }
+}
+
+#[test]
+fn selected_mix_and_stems_are_bit_exact_crops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let score = Arc::new(
+        compile(
+            r#"setcpm(34.25); length(4);
+            track("Held", note("c3").slow(4).s("supersaw").lpf(820).gain(0.1));
+            track("Air", s("noise").slow(4).hpf(1200).gain(0.04));
+            track("Hits", note("a4*3").release(0.2).gain(0.1));"#,
+        )
+        .unwrap(),
+    );
+    let frame = |i| score.frame(Time::from_integer(i), 48000);
+    assert_eq!(frame(1)..frame(2), 84088..168175);
+    let full = take(&score).bounce(tmp.path(), true, |_| {}).unwrap();
+    for cycles in [1..2, 2..4, 0..1] {
+        let start = frame(cycles.start as i64);
+        let end = frame(cycles.end as i64);
+        let stems = start != 0;
+        let mut progress = vec![];
+        let dir = take(&score)
+            .bounce_cycles_to(
+                tmp.path().join(format!("from-{start}")),
+                cycles,
+                stems,
+                |p| progress.push(p),
+            )
+            .unwrap();
+        assert!(progress.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(progress.last(), Some(&100));
+        if stems {
+            assert!(progress.iter().any(|&p| u64::from(p) * end < start * 100));
+        } else {
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+        }
+        let files = ["mix.wav", "01-Held.wav", "02-Air.wav", "03-Hits.wav"];
+        for &name in &files[..if stems { files.len() } else { 1 }] {
+            let original = wav(&full, name, frame(4));
+            let expected = &original[2 * start as usize..2 * end as usize];
+            let actual = wav(&dir, name, end - start);
+            if name == "01-Held.wav" {
+                assert!(actual[..2].iter().any(|&x| x != 0.));
+            }
+            for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{name} sample {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_ranges_and_conflicts_leave_destinations_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let score = Arc::new(compile(SONG).unwrap());
+    let dir = tmp.path().join("out");
+    for cycles in [
+        1..1,
+        std::ops::Range { start: 3, end: 1 },
+        2..6,
+        0..usize::MAX,
+    ] {
+        assert_eq!(
+            take(&score)
+                .bounce_cycles_to(dir.clone(), cycles, true, |_| {})
+                .unwrap_err(),
+            "Selected cycles are outside this draft"
+        );
+        assert!(!dir.exists());
+    }
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("mix.wav"), b"sentinel").unwrap();
+    assert!(
+        take(&score)
+            .bounce_cycles_to(dir.clone(), 1..2, true, |_| {})
+            .is_err()
+    );
+    assert_eq!(std::fs::read(dir.join("mix.wav")).unwrap(), b"sentinel");
+}
+
+#[test]
+fn wav_limit_applies_only_to_saved_frames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let score = Arc::new(compile(r#"setcpm(5);length(1024);track("T",silence());"#).unwrap());
+    let dir = tmp.path().join("out");
+    assert_eq!(
+        take(&score)
+            .bounce_to(dir.clone(), false, |_| {})
+            .unwrap_err(),
+        "Export exceeds WAV's 4 GiB limit; select fewer cycles or increase tempo"
+    );
+    assert!(!dir.exists());
+    let last = take(&score).cycle_frames(1023..1024).unwrap();
+    assert_eq!(last.end - last.start, 576000);
+    let dir = take(&score)
+        .bounce_cycles_to(dir, 0..1, false, |_| {})
+        .unwrap();
+    assert!(wav(&dir, "mix.wav", 576000).iter().all(|&x| x == 0.));
 }

@@ -13,6 +13,7 @@ mod timeline;
 mod view;
 use eframe::egui::{self, Color32, Key, Modifiers, Panel, Ui, ViewportCommand};
 use std::{
+    ops::Range,
     path::PathBuf,
     sync::{
         Arc,
@@ -70,11 +71,16 @@ enum Job {
     Play(u32, usize),
     Preview,
 }
+struct ExportPreview {
+    snapshot: Snapshot,
+    selection: Option<Range<usize>>,
+    selected_only: bool,
+}
 enum Reply {
     Ready(u64, u64, Result<(Box<Renderer>, String), Diagnostic>),
     Checked(u64, Result<(), Diagnostic>),
     Browser(browser::ResultMsg),
-    Preview(u64, Result<Snapshot, Diagnostic>),
+    Preview(u64, Result<ExportPreview, Diagnostic>),
     Progress(u32),
     Exported(Result<PathBuf, String>),
 }
@@ -126,13 +132,14 @@ pub struct Studio {
     reference: usize,
     browser: Option<SampleBrowser>,
     browser_jobs: BrowserJobs,
-    preview: Option<Snapshot>,
+    preview: Option<ExportPreview>,
+    preview_pending: bool,
     destination: Option<PathBuf>,
     progress: Option<u32>,
     stems: bool,
     export_status: Option<Result<PathBuf, String>>,
     zoom: f32,
-    selection: Option<std::ops::Range<usize>>,
+    selection: Option<Range<usize>>,
     loop_enabled: bool,
     drag_origin: Option<usize>,
 }
@@ -160,6 +167,60 @@ fn footer(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
     ui.add_space(4.);
     ui.separator();
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
+}
+impl ExportPreview {
+    fn scope(&mut self, ui: &mut Ui) -> Option<Range<usize>> {
+        let selected = self
+            .selection
+            .clone()
+            .map(|cycles| self.snapshot.cycle_frames(cycles));
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.selected_only, false, "Full draft");
+            ui.add_enabled_ui(matches!(selected, Some(Ok(_))), |ui| {
+                ui.radio_value(&mut self.selected_only, true, "Selected cycles");
+            });
+            if let Some(range) = &self.selection {
+                let start = range.start + 1;
+                let end = range.end;
+                ui.strong(if start == end {
+                    format!("Cycle {start:02}")
+                } else {
+                    format!("Cycles {start:02}–{end:02}")
+                });
+            }
+        });
+
+        let full;
+        let (cycles, frames) = if self.selected_only {
+            (self.selection.clone()?, selected.as_ref()?)
+        } else {
+            let cycles = 0..self.snapshot.score.cycles as usize;
+            full = self.snapshot.cycle_frames(cycles.clone());
+            (cycles, &full)
+        };
+        match frames {
+            Ok(frames) => {
+                let seconds = (frames.end - frames.start) as f64 / 48000.;
+                let count = cycles.len();
+                let unit = if count == 1 { "cycle" } else { "cycles" };
+                ui.label(format!(
+                    "{count} {unit}  /  {seconds:.2} s  /  48 kHz stereo float"
+                ));
+            }
+            Err(error) => {
+                ui.colored_label(RED, error);
+            }
+        }
+        match &selected {
+            None => ui.weak("Drag the arrangement ruler to select cycles."),
+            Some(Err(error)) => ui.colored_label(RED, error),
+            Some(Ok(_)) if self.selected_only => {
+                ui.weak("Exact crop · Earlier audio is processed but not saved.")
+            }
+            Some(Ok(_)) => ui.weak(""),
+        };
+        frames.is_ok().then_some(cycles)
+    }
 }
 impl Studio {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -215,6 +276,7 @@ impl Studio {
             browser: None,
             browser_jobs: BrowserJobs::default(),
             preview: None,
+            preview_pending: false,
             destination: None,
             progress: None,
             stems: true,
@@ -496,9 +558,10 @@ impl Studio {
         let g = self.generation;
         let rev = self.draft;
         let name = self.name().to_owned();
+        let selection = self.selection.clone();
         self.message.clear();
         if matches!(job, Job::Preview) {
-            self.message.push_str("Reading arrangement");
+            self.preview_pending = true;
         }
         std::thread::spawn(move || {
             let score = compile(&doc.source).map(Arc::new);
@@ -522,12 +585,16 @@ impl Studio {
                 ),
                 Job::Preview => Reply::Preview(
                     rev,
-                    score.map(|score| Snapshot {
-                        score,
-                        root,
-                        mix: doc.mix,
-                        master: doc.master,
-                        name,
+                    score.map(|score| ExportPreview {
+                        snapshot: Snapshot {
+                            score,
+                            root,
+                            mix: doc.mix,
+                            master: doc.master,
+                            name,
+                        },
+                        selection,
+                        selected_only: false,
                     }),
                 ),
             };
@@ -582,19 +649,29 @@ impl Studio {
                     self.progress = None;
                     self.export_status = Some(result);
                 }
-                Reply::Preview(rev, res) if rev == self.draft => match res {
-                    Ok(score) => {
-                        self.destination = self
-                            .destination
-                            .as_deref()
-                            .and_then(|dir| dir.parent())
-                            .map(|parent| score.next_destination(parent));
-                        self.export_status = None;
-                        self.preview = Some(score);
-                        self.message.clear()
+                Reply::Preview(rev, res) => {
+                    self.preview_pending = false;
+                    if rev != self.draft
+                        || self.closing
+                        || self.progress.is_some()
+                        || self.modal_open()
+                    {
+                        continue;
                     }
-                    Err(e) => self.diagnostic = Some(e),
-                },
+                    match res {
+                        Ok(preview) => {
+                            self.destination = self
+                                .destination
+                                .as_deref()
+                                .and_then(|dir| dir.parent())
+                                .map(|parent| preview.snapshot.next_destination(parent));
+                            self.export_status = None;
+                            self.preview = Some(preview);
+                            self.message.clear()
+                        }
+                        Err(e) => self.diagnostic = Some(e),
+                    }
+                }
                 _ => (),
             }
         }
@@ -769,8 +846,8 @@ impl Studio {
             self.recovery_dialog(ctx);
             return;
         }
-        if let Some(snapshot) = &self.preview {
-            let mut render = false;
+        if let Some(preview) = &mut self.preview {
+            let mut render = None;
             let mut cancel = false;
             modal(ctx, "export").show(ctx, |ui| {
                 ui.set_width(480.);
@@ -778,14 +855,11 @@ impl Studio {
                 if self.running && self.live_draft != Some(self.draft) {
                     ui.colored_label(GOLD, "Draft differs from playback");
                 }
-                ui.label(format!(
-                    "{} cycles  /  {:.2} s  /  48 kHz stereo float",
-                    snapshot.score.cycles,
-                    snapshot.score.frames(48000) as f64 / 48000.
-                ));
+                let cycles = preview.scope(ui);
+                let snapshot = &preview.snapshot;
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(140.)
+                    .max_height(112.)
                     .show(ui, |ui| {
                         for track in &snapshot.score.tracks {
                             ui.add(egui::Label::new(&track.name).truncate())
@@ -807,21 +881,22 @@ impl Studio {
                     ui.weak("Choose a destination to enable Render.");
                 }
                 footer(ui, |ui| {
-                    render = ui
-                        .add_enabled(self.destination.is_some(), primary("Render"))
-                        .clicked();
+                    let ready = cycles.is_some() && self.destination.is_some();
+                    if ui.add_enabled(ready, primary("Render")).clicked() {
+                        render = cycles;
+                    }
                     cancel = ui.button("Cancel").clicked();
                 });
             });
-            if render {
-                let snapshot = self.preview.take().unwrap();
+            if let Some(cycles) = render {
+                let snapshot = self.preview.take().unwrap().snapshot;
                 let dir = self.destination.clone().unwrap();
                 let stems = self.stems;
                 self.progress = Some(0);
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let result = snapshot.bounce_to(dir, stems, |p| {
+                    let result = snapshot.bounce_cycles_to(dir, cycles, stems, |p| {
                         let _ = tx.send(Reply::Progress(p));
                         ctx.request_repaint();
                     });
@@ -902,7 +977,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
 .gain("0.2 0.4") .pan(0.5) .legato(1) .speed(-1)
 .attack(0.01) .decay(0.1) .sustain(0.6) .release(0.3)
 .begin(0) .end(1) .hpf(50) .lpf(6000) .crush(8) .distort(2)"#);
-                    ui.label("Record arms a new WAV. End take keeps playing. Browser preview is not recorded. Export renders the full draft.");
+                    ui.label("Record arms a new WAV. End take keeps playing. Browser preview is not recorded. Export renders the full draft or selected cycles.");
                 }
                 _=>{
                     egui::Grid::new("shortcuts").num_columns(2).spacing([24., 6.]).show(ui, |ui| {
@@ -1104,7 +1179,10 @@ impl eframe::App for Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
     #[test]
     fn examples() {
         for (name, s) in EXAMPLES {
@@ -1124,13 +1202,7 @@ mod tests {
                 "Sample banks" => app.browser = Some(SampleBrowser::default()),
                 _ => {
                     app.doc.source.push_str("\ntrack(\"Bass\",note(\"c2\"));");
-                    app.preview = Some(Snapshot {
-                        score: Arc::new(compile(&app.doc.source).unwrap()),
-                        root: None,
-                        mix: app.doc.mix.clone(),
-                        master: app.doc.master,
-                        name: app.name().into(),
-                    });
+                    app.preview = Some(export_preview(&app, None));
                 }
             }
             let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
@@ -1151,6 +1223,124 @@ mod tests {
             assert!(h.state().dirty && h.state().path.is_none() && h.state().progress.is_none());
         }
     }
+    fn export_preview(app: &Studio, selection: Option<Range<usize>>) -> ExportPreview {
+        ExportPreview {
+            snapshot: Snapshot {
+                score: Arc::new(compile(&app.doc.source).unwrap()),
+                root: None,
+                mix: app.doc.mix.clone(),
+                master: app.doc.master,
+                name: app.name().into(),
+            },
+            selection,
+            selected_only: false,
+        }
+    }
+
+    fn send_preview(app: &mut Studio, selection: Option<Range<usize>>) {
+        app.preview_pending = true;
+        app.tx
+            .send(Reply::Preview(
+                app.draft,
+                Ok(export_preview(app, selection)),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_preview_releases_export_without_replacing_diagnostics() {
+        let mut app = Studio::new(&egui::Context::default());
+        send_preview(&mut app, Some(0..1));
+        app.load_document(Project::new(""), None);
+        assert!(app.preview_pending);
+        app.diagnostic = Some("current error".into());
+        app.poll(&egui::Context::default());
+        assert!(!app.preview_pending && !app.modal_open());
+        assert_eq!(app.diagnostic.unwrap().message, "current error");
+    }
+
+    const FOUR: &str = r#"setcpm(30);length(4);track("T",silence());"#;
+    const FULL: &str = "4 cycles  /  8.00 s  /  48 kHz stereo float";
+
+    #[test]
+    fn export_uses_captured_cycles_and_resets_to_full_on_reopen() {
+        let mut app = Studio::new(&egui::Context::default());
+        app.load_document(Project::new(FOUR), None);
+        send_preview(&mut app, Some(1..3));
+        app.selection = Some(0..1);
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        h.get_by_label("Cycles 02–03");
+        h.get_by_label(FULL);
+        h.get_by_label("Selected cycles").click();
+        h.run();
+        h.get_by_label("2 cycles  /  4.00 s  /  48 kHz stereo float");
+        h.get_by_label("Exact crop · Earlier audio is processed but not saved.");
+        h.get_by_label("Full draft").click();
+        h.run();
+        h.get_by_label(FULL);
+        h.get_by_label("Selected cycles").click();
+        h.run();
+        h.key_press_modifiers(Modifiers::CTRL, Key::Period);
+        h.run();
+        h.get_by_label("2 cycles  /  4.00 s  /  48 kHz stereo float");
+        h.key_press(Key::Escape);
+        h.run();
+        assert!(!h.state().modal_open());
+        assert_eq!(h.state().selection, Some(0..1));
+        send_preview(h.state_mut(), Some(0..1));
+        h.run();
+        h.get_by_label("Cycle 01");
+        h.get_by_label(FULL);
+    }
+
+    #[test]
+    fn missing_and_outdated_selections_leave_full_export_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (selection, message) in [
+            (None, "Drag the arrangement ruler to select cycles."),
+            (Some(2..6), "Selected cycles are outside this draft"),
+        ] {
+            let mut app = Studio::new(&egui::Context::default());
+            app.load_document(Project::new(FOUR), None);
+            app.destination = Some(tmp.path().join("prior"));
+            send_preview(&mut app, selection.clone());
+            let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+            h.run();
+            if selection.is_some() {
+                h.get_by_label("Cycles 03–06");
+            }
+            h.get_by_label(message);
+            h.get_by_label(FULL);
+            assert!(
+                h.get_by_label("Selected cycles")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+            assert!(!h.get_by_label("Render").accesskit_node().is_disabled());
+        }
+    }
+
+    #[test]
+    fn short_selection_enables_render_for_oversized_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = Studio::new(&egui::Context::default());
+        app.load_document(
+            Project::new(r#"setcpm(5);length(1024);track("T",silence());"#),
+            None,
+        );
+        app.destination = Some(tmp.path().join("prior"));
+        send_preview(&mut app, Some(1023..1024));
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        h.get_by_label("Export exceeds WAV's 4 GiB limit; select fewer cycles or increase tempo");
+        assert!(h.get_by_label("Render").accesskit_node().is_disabled());
+        h.get_by_label("Selected cycles").click();
+        h.run();
+        h.get_by_label("1 cycle  /  12.00 s  /  48 kHz stereo float");
+        assert!(!h.get_by_label("Render").accesskit_node().is_disabled());
+    }
+
     #[test]
     fn stale_checks_do_not_replace_explicit_results() {
         let mut app = Studio::new(&egui::Context::default());
