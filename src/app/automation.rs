@@ -1,9 +1,10 @@
 use super::*;
 use egui::{Align2, FontId, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tidebox::{
     Track,
-    engine::{Fader, Point},
+    effects::Param,
+    engine::{Fader, Mix, Point},
 };
 
 const HEIGHT: f32 = 54.;
@@ -12,6 +13,7 @@ const PAD: f32 = 7.;
 #[derive(Default)]
 pub(super) struct Editor {
     expanded: BTreeSet<String>,
+    effects: BTreeMap<String, Vec<Param>>,
     pub offsets: Vec<f32>,
     drag: Option<(Id, usize)>,
 }
@@ -39,17 +41,20 @@ impl Grid {
 enum Parameter {
     Gain,
     Pan,
+    Fx(Param),
 }
 impl Parameter {
-    fn max(self) -> f32 {
+    fn range(self) -> (f32, f32) {
         match self {
-            Self::Gain => 2.,
-            Self::Pan => 1.,
+            Self::Gain => (0., 2.),
+            Self::Pan => (0., 1.),
+            Self::Fx(p) => (p.spec().min, p.spec().max),
         }
     }
     fn label(self, value: f32) -> String {
         match self {
             Self::Gain => format!("{value:.2}×"),
+            Self::Fx(p) => p.display(value),
             Self::Pan if value == 0.5 => "Center".into(),
             Self::Pan => format!(
                 "{} {:.0}%",
@@ -61,6 +66,27 @@ impl Parameter {
 }
 
 impl Editor {
+    pub fn from_mix(mix: &Mix) -> Self {
+        let mut editor = Self::default();
+        for (name, fader) in mix {
+            if !fader.fx.curves.is_empty() {
+                editor
+                    .effects
+                    .insert(name.clone(), fader.fx.curves.keys().copied().collect());
+            }
+        }
+        editor
+    }
+
+    pub fn show_param(&mut self, tracks: &[Track], i: usize, param: Param) {
+        let name = &tracks[i].name;
+        self.expanded.insert(name.clone());
+        let lanes = self.effects.entry(name.clone()).or_default();
+        lanes.retain(|&p| p != param);
+        lanes.insert(0, param);
+        self.layout(tracks);
+    }
+
     pub fn layout(&mut self, tracks: &[Track]) {
         self.drag = None;
         self.offsets.clear();
@@ -69,7 +95,7 @@ impl Editor {
         for track in tracks {
             y += timeline::LANE;
             if self.expanded.contains(&track.name) {
-                y += HEIGHT * 2.;
+                y += HEIGHT * (2 + self.effects.get(&track.name).map_or(0, Vec::len)) as f32;
             }
             self.offsets.push(y);
         }
@@ -90,16 +116,17 @@ impl Editor {
         grid: &Grid,
         i: usize,
         top: f32,
+        name: &str,
         fader: &mut Fader,
     ) -> bool {
         let mut changed = false;
-        for (row, (parameter, points)) in [
-            (Parameter::Gain, &mut fader.gain_curve),
-            (Parameter::Pan, &mut fader.pan_curve),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let effects = self.effects.get(name).map_or(&[][..], Vec::as_slice);
+        let lanes = effects
+            .iter()
+            .copied()
+            .map(Parameter::Fx)
+            .chain([Parameter::Gain, Parameter::Pan]);
+        for (row, parameter) in lanes.enumerate() {
             let top = top + row as f32 * HEIGHT;
             let id = ui.scope_id().with(("automation", i, row));
             let rect =
@@ -108,15 +135,25 @@ impl Editor {
             if !visible.is_positive() {
                 continue;
             }
-            let max = parameter.max();
-            let y = |value: f32| rect.bottom() - PAD - (HEIGHT - 2. * PAD) * value / max;
+            let mut fresh = Vec::new();
+            let points = match parameter {
+                Parameter::Gain => &mut fader.gain_curve,
+                Parameter::Pan => &mut fader.pan_curve,
+                Parameter::Fx(p) => fader.fx.curves.get_mut(&p).unwrap_or(&mut fresh),
+            };
+            let (min, max) = parameter.range();
+            let y = |value: f32| {
+                rect.bottom() - PAD - (HEIGHT - 2. * PAD) * ((value - min) / (max - min))
+            };
             let pos = |p: Point| pos2(grid.x(p.beat), y(p.value));
             let point = |p: Pos2, cycles: bool| {
                 let normalized = ((rect.bottom() - PAD - p.y) / (HEIGHT - 2. * PAD)).clamp(0., 1.);
-                let value = if (p.y - rect.center().y).abs() <= 1.5 {
-                    max / 2.
+                let value = if matches!(parameter, Parameter::Fx(Param::Division)) {
+                    (normalized * max).round()
+                } else if (p.y - rect.center().y).abs() <= 1.5 {
+                    (min + max) * 0.5
                 } else {
-                    normalized * max
+                    (min + normalized * (max - min)).clamp(min, max)
                 };
                 Point {
                     beat: grid.beat(p.x, cycles),
@@ -196,6 +233,7 @@ impl Editor {
                 r.hover_pos()
                     .map(|p| hit(p, points).map_or_else(|| point(p, cycles), |j| points[j]))
             });
+            let empty = points.is_empty();
             let ink = accent(i);
             let paint = ui.painter().with_clip_rect(visible);
             paint.rect_filled(rect, 0., WELL.gamma_multiply(0.62));
@@ -234,6 +272,7 @@ impl Editor {
             let (title, scale) = match parameter {
                 Parameter::Gain => ("Gain", "0 – 2×"),
                 Parameter::Pan => ("Pan", "Up R  ·  Down L"),
+                Parameter::Fx(p) => (p.spec().label, "FX"),
             };
             gutter.text(
                 label.min + vec2(10., 15.),
@@ -265,6 +304,13 @@ impl Editor {
                     MUTED,
                 );
             }
+            if let Parameter::Fx(p) = parameter {
+                if !fresh.is_empty() {
+                    fader.fx.curves.insert(p, fresh);
+                } else if empty {
+                    fader.fx.curves.remove(&p);
+                }
+            }
         }
         changed
     }
@@ -280,6 +326,55 @@ mod tests {
     use egui_kittest::Harness;
 
     #[test]
+    fn editing_fx_lanes_snaps_delay_and_preserves_signed_gain() {
+        let mut editor = Editor::default();
+        editor
+            .effects
+            .insert("Track".into(), vec![Param::Division, Param::Low]);
+        let mut h = Harness::new_ui_state(
+            |ui, (editor, fader): &mut (Editor, Fader)| {
+                let grid = Grid {
+                    x: 100.,
+                    step: 40.,
+                    beats: 16,
+                    body: Rect::from_min_size(pos2(100., 50.), vec2(640., 300.)),
+                    labels: Rect::from_min_size(pos2(0., 50.), vec2(100., 300.)),
+                };
+                ui.allocate_rect(grid.body, Sense::hover());
+                editor.draw(ui, &grid, 0, 50., "Track", fader);
+            },
+            (editor, Fader::default()),
+        );
+        h.run();
+        assert!(h.state().1.fx.is_empty());
+        for pos in [
+            pos2(180., 50. + HEIGHT * 0.5),
+            pos2(260., 50. + 2. * HEIGHT - PAD),
+        ] {
+            h.event(Event::PointerMoved(pos));
+            h.step();
+            for pressed in [true, false] {
+                h.event(Event::PointerButton {
+                    pos,
+                    button: Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+                h.step();
+            }
+        }
+        let curves = &h.state().1.fx.curves;
+        assert_eq!(curves[&Param::Division], [Point { beat: 2, value: 3. }]);
+        assert_eq!(
+            curves[&Param::Low],
+            [Point {
+                beat: 4,
+                value: -12.
+            }]
+        );
+    }
+
+    #[test]
     fn editing_scrolled_lanes_preserves_neighbors_and_other_parameters() {
         let mut h = Harness::new_ui_state(
             |ui, (editor, fader): &mut (Editor, Fader)| {
@@ -291,7 +386,7 @@ mod tests {
                     labels: Rect::from_min_max(pos2(0., 50.), pos2(100., 200.)),
                 };
                 ui.allocate_rect(grid.body, Sense::hover());
-                editor.draw(ui, &grid, 0, 50., fader);
+                editor.draw(ui, &grid, 0, 50., "Track", fader);
             },
             (Editor::default(), Fader::default()),
         );

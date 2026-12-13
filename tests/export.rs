@@ -223,6 +223,68 @@ fn automated_stems_follow_track_names_and_absolute_crop_time() {
 }
 
 #[test]
+fn rack_and_echo_history_match_live_mix_stems_and_selected_cycles() {
+    use tidebox::effects::{ORDER, Param::*};
+    let tmp = tempfile::tempdir().unwrap();
+    let score = Arc::new(
+        compile(
+            r#"setcpm(60);length(2);
+        track("A",note("<c4 ~>").gain(0.1));
+        track("B",note("a2").gain(0.1));"#,
+        )
+        .unwrap(),
+    );
+    let snapshot = || {
+        let mut s = take(&score);
+        let rack = &mut s.mix.entry("A".into()).or_default().fx;
+        rack.enabled.extend(ORDER);
+        rack.values.extend([
+            (Mid, 6.),
+            (Division, 5.),
+            (DelayMix, 0.75),
+            (ReverbMix, 0.4),
+        ]);
+        rack.curves.insert(
+            Feedback,
+            vec![
+                Point {
+                    beat: 0,
+                    value: 0.2,
+                },
+                Point {
+                    beat: 4,
+                    value: 0.8,
+                },
+            ],
+        );
+        s
+    };
+    let full = snapshot().bounce(tmp.path(), true, |_| {}).unwrap();
+    let crop = snapshot()
+        .bounce_cycles_to(tmp.path().join("crop"), 1..2, true, |_| {})
+        .unwrap();
+    let mut live = Renderer::new(
+        samples::prepare(score.clone(), None, false).unwrap(),
+        48000,
+        &snapshot().mix,
+        0.8,
+    );
+    let mix = wav(&full, "mix.wav", 96000);
+    let lead = wav(&full, "01-A.wav", 96000);
+    let bass = wav(&full, "02-B.wav", 96000);
+    for frame in 0..96000 {
+        let pair = 2 * frame..2 * frame + 2;
+        assert_eq!(live.render(), mix[pair.clone()]);
+        assert_eq!(live.parts[0], lead[pair.clone()]);
+        assert_eq!(live.parts[1], bass[pair]);
+    }
+    assert!(lead[144000..].iter().any(|s| s.abs() > 0.001));
+    for (name, all) in [("mix.wav", mix), ("01-A.wav", lead), ("02-B.wav", bass)] {
+        assert_eq!(wav(&crop, name, 48000), all[96000..]);
+    }
+}
+
+#[test]
 fn invalid_ranges_and_conflicts_leave_destinations_alone() {
     let tmp = tempfile::tempdir().unwrap();
     let score = Arc::new(compile(SONG).unwrap());

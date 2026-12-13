@@ -362,7 +362,7 @@ impl Studio {
                 }
                 let top = y + self.automation.offsets[i] + LANE;
                 let fader = self.doc.mix.get_mut(&self.score.tracks[i].name).unwrap();
-                if self.automation.draw(ui, &grid, i, top, fader) {
+                if self.automation.draw(ui, &grid, i, top, &self.score.tracks[i].name, fader) {
                     edited = Some(i);
                 }
                 if ui.rect_contains_pointer(Rect::from_min_max(pos2(body.left(), top), pos2(body.right().min(end), y + self.automation.offsets[i + 1])).intersect(body)) {
@@ -426,7 +426,7 @@ impl Studio {
                 }
                 gutter.rect_filled(label, 0., if selected { CONTROL } else { PANEL });
                 let expanded = self.automation.open(i);
-                let has_points = !f.gain_curve.is_empty() || !f.pan_curve.is_empty();
+                let has_points = !f.gain_curve.is_empty() || !f.pan_curve.is_empty() || !f.fx.curves.is_empty();
                 let slot = Rect::from_center_size(label.right_center() - vec2(22., 0.), vec2(38., 22.));
                 let mut cell = ui.new_child(egui::UiBuilder::new().id_salt(("auto", i)).max_rect(slot));
                 cell.shrink_clip_rect(labels);
@@ -434,9 +434,9 @@ impl Studio {
                 cell.spacing_mut().button_padding = vec2(3., 1.);
                 let text = egui::RichText::new("Auto").size(12.).color(if expanded { BG } else if has_points { tint } else { MUTED });
                 let button = egui::Button::new(text).fill(if expanded { tint } else { WELL });
-                let response = cell.add_sized(slot.size(), button).on_hover_text("Show or hide gain and pan automation");
+                let response = cell.add_sized(slot.size(), button).on_hover_text("Show or hide track automation");
                 if response.hovered() || response.has_focus() {
-                    self.hint = Some("Show or hide gain and pan automation");
+                    self.hint = Some("Show or hide track automation");
                 }
                 if response.clicked() {
                     toggle = Some(i);
@@ -540,11 +540,7 @@ impl Studio {
             }
         }
         if let Some(i) = edited {
-            self.project_changed();
-            let name = &self.score.tracks[i].name;
-            for (_, controls) in self.live.iter().chain(self.queued.iter()) {
-                controls.update_automation(&self.doc.mix, Some(name));
-            }
+            self.track_automation_changed(i);
         }
         if let Some(i) = recall {
             self.recall_region(i);

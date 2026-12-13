@@ -186,7 +186,7 @@ impl Studio {
             slot(
                 10.,
                 inset,
-                w - 82. - if meter.over() { 36. } else { 0. },
+                w - 116. - if meter.over() { 36. } else { 0. },
                 24.,
             )
         };
@@ -222,6 +222,28 @@ impl Studio {
             if r.hovered() || r.has_focus() {
                 hint = Some("Select track · Alt+M mute · Alt+S solo");
             }
+            let fx_rect = if vertical {
+                slot(w / 2. - 49., 34., 32., 28.)
+            } else {
+                slot(w - 100., inset + 1., 30., 22.)
+            };
+            let label = RichText::new("FX").size(12.).strong();
+            let fx = if f.fx.enabled.is_empty() {
+                Button::new(label)
+            } else {
+                Button::new(label.color(BG)).fill(tint)
+            }
+            .wrap_mode(egui::TextWrapMode::Extend);
+            let response = ui
+                .put(fx_rect, fx)
+                .on_hover_text("Track effects and automation");
+            if response.hovered() || response.has_focus() {
+                hint = Some("FX · EQ, delay, reverb and compression");
+            }
+            if response.clicked() {
+                self.fx_panel = Some(fx::Panel::new(name, &f.fx));
+                clicked = true;
+            }
             for (j, (value, key, color, help)) in [
                 (&mut f.mute, "M", RED, "Mute · Alt+M"),
                 (&mut f.solo, "S", GOLD, "Solo · Alt+S"),
@@ -230,7 +252,7 @@ impl Studio {
             .enumerate()
             {
                 let r = if vertical {
-                    slot(w / 2. - 36. + 38. * j as f32, 34., 34., 28.)
+                    slot(w / 2. - 14. + 33. * j as f32, 34., 30., 28.)
                 } else {
                     slot(w - 66. + 32. * j as f32, inset + 1., 28., 22.)
                 };
@@ -275,7 +297,7 @@ impl Studio {
             let at = if vertical {
                 rect.min + vec2(w / 2., 73.)
             } else {
-                rect.min + vec2(w - 88., inset + 12.)
+                rect.min + vec2(w - if index.is_some() { 122. } else { 88. }, inset + 12.)
             };
             p.text(
                 at,

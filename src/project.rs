@@ -49,6 +49,9 @@ impl Project {
             return Err("Invalid name or fader outside 0..2".into());
         }
         for fader in self.mix.values() {
+            if !fader.fx.valid() {
+                return Err("Invalid effect setting or automation curve".into());
+            }
             for (points, max) in [(&fader.gain_curve, 2.), (&fader.pan_curve, 1.)] {
                 if points
                     .iter()
@@ -122,6 +125,7 @@ mod tests {
         let mut doc = Project::open(&path).unwrap();
         let f = doc.mix.get_mut("A").unwrap();
         assert!(f.gain_curve.is_empty() && f.pan_curve.is_empty());
+        assert!(f.fx.is_empty());
         f.gain_curve.push(Point {
             beat: 4096,
             value: 2.,
@@ -140,6 +144,55 @@ mod tests {
                 .push(Point { beat, value });
             assert!(bad.save(&path).is_err());
         }
+        assert_eq!(Project::open(&path).unwrap(), doc);
+    }
+
+    #[test]
+    fn rack_round_trip_and_invalid_settings() {
+        use crate::{
+            effects::{Effect, Param},
+            engine::Point,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fx.tide");
+        let mut doc = Project::new("");
+        let fx = &mut doc.mix.entry("Lead".into()).or_default().fx;
+        fx.enabled.insert(Effect::Delay);
+        fx.values.insert(Param::Division, 2.);
+        fx.values.insert(Param::Low, -3.);
+        fx.curves.insert(
+            Param::DelayMix,
+            vec![
+                Point {
+                    beat: 0,
+                    value: 0.1,
+                },
+                Point {
+                    beat: 16,
+                    value: 0.8,
+                },
+            ],
+        );
+        doc.save(&path).unwrap();
+        for (p, value) in [
+            (Param::Feedback, 1.),
+            (Param::Division, 1.5),
+            (Param::Ratio, 0.),
+        ] {
+            let mut bad = doc.clone();
+            bad.mix.get_mut("Lead").unwrap().fx.values.insert(p, value);
+            assert!(bad.save(&path).is_err());
+        }
+        let mut bad = doc.clone();
+        bad.mix
+            .get_mut("Lead")
+            .unwrap()
+            .fx
+            .curves
+            .get_mut(&Param::DelayMix)
+            .unwrap()
+            .reverse();
+        assert!(bad.save(&path).is_err());
         assert_eq!(Project::open(&path).unwrap(), doc);
     }
 

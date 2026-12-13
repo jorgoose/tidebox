@@ -20,7 +20,11 @@ Drag across the ruler, open **Regions**, enter a name and choose **Add region**.
 
 Overlapping regions stack in separate rows. **Regions → Edit** lets you rename a region, replace its cycles with the current selection or remove it. Shortening the arrangement keeps out-of-range regions in the list until you edit them or extend the arrangement again.
 
-**Auto** beside a track opens its gain and pan lanes. Click to add a point, drag it to move it, or right-click it to remove it. Points snap to beats. Hold **Shift** to snap to whole cycles, including named region boundaries. The left column shows the cycle, beat and value under the pointer. Between points the value changes linearly; before the first and after the last it stays constant.
+**FX** on a mixer track opens its effects rack. Audio runs through three-band EQ, tempo-synced delay, stereo reverb and compression, then the track fader and automation. Click **Off** to enable an effect, **On** to bypass it without losing settings. Changes are live and saved with the track. Delay and reverb tails carry into selected-cycle exports; seeking or looping resets the rack's audio history.
+
+Choose **Draw** beside an effect parameter to open its lane in Arrangement. **Edit** returns to an existing curve. Points override the manual setting; right-click the last point or use **Clear curve** to restore it. Delay time snaps to the nearest listed subdivision.
+
+**Auto** beside a track shows or hides its effect, gain and pan lanes. Click to add a point, drag it to move it, or right-click it to remove it. Points snap to beats. Hold **Shift** to snap to whole cycles, including named region boundaries. The left column shows the cycle, beat and value under the pointer. Between points the value changes linearly; before the first and after the last it stays constant.
 
 Gain multiplies the mixer level (0–2×, middle is 1×). Pan balances the track's stereo signal (up for right, down for left, middle preserves the score's pan). Empty lanes are neutral. Edits affect playback immediately without Apply. Automation follows track names, saves with the project and is included in the mix and stems. Points beyond a shortened arrangement are preserved but inactive.
 

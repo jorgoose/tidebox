@@ -1,5 +1,6 @@
 use crate::{
     Score,
+    effects::{self, Rack},
     pattern::{Event, Time},
     samples::{Prepared, Sample},
 };
@@ -31,6 +32,8 @@ pub struct Fader {
     pub gain_curve: Vec<Point>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pan_curve: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Rack::is_empty")]
+    pub fx: Rack,
 }
 impl Default for Fader {
     fn default() -> Self {
@@ -40,11 +43,16 @@ impl Default for Fader {
             solo: false,
             gain_curve: Vec::new(),
             pan_curve: Vec::new(),
+            fx: Rack::default(),
         }
     }
 }
 pub type Mix = BTreeMap<String, Fader>;
-fn curve_values(points: &[Point], end: usize, default: f32) -> impl Iterator<Item = f32> + '_ {
+pub(crate) fn curve_values(
+    points: &[Point],
+    end: usize,
+    default: f32,
+) -> impl Iterator<Item = f32> + '_ {
     let points = &points[..points.partition_point(|p| p.beat <= end)];
     let mut next = 0;
     (0..=end).map(move |beat| {
@@ -69,6 +77,7 @@ struct Level {
     // Published once by the control thread. Each beat's gain and pan travel
     // together; the audio thread never takes ownership of editable vectors.
     automation: OnceLock<Box<[AtomicU64]>>,
+    fx: effects::Control,
 }
 impl Level {
     fn automate(&self, fader: &Fader, beats: usize) {
@@ -127,10 +136,10 @@ impl Controls {
             if track.is_some_and(|name| name != tr.name) {
                 continue;
             }
-            level.automate(
-                mix.get(&tr.name).unwrap_or(&default),
-                self.score.cycles as usize * 4,
-            );
+            let fader = mix.get(&tr.name).unwrap_or(&default);
+            let beats = self.score.cycles as usize * 4;
+            level.automate(fader, beats);
+            level.fx.publish(&fader.fx, beats);
         }
     }
 
@@ -480,6 +489,7 @@ pub struct Renderer {
     cursor: usize,
     voices: Vec<Voice>,
     ramps: Vec<Ramp>,
+    fx: Vec<effects::Processor>,
     fade: u32,
 }
 impl Renderer {
@@ -529,6 +539,9 @@ impl Renderer {
             active.retain(|&i| hits[i].active_at(edge - hits[i].frame));
             held.push(active.clone());
         }
+        let fx = (0..lanes)
+            .map(|_| effects::Processor::new(rate, score.bpm))
+            .collect();
         let controls = Arc::new(Controls {
             score,
             lanes: (0..lanes).map(|_| Level::default()).collect(),
@@ -567,6 +580,7 @@ impl Renderer {
             cursor: 0,
             voices: Vec::with_capacity(POLYPHONY),
             ramps,
+            fx,
             fade: (rate / 200).max(1),
         }
     }
@@ -659,10 +673,11 @@ impl Renderer {
         let start = self.beats[self.beat];
         let end = self.beats[self.beat + 1];
         let fraction = (frame - start) as f32 / (end - start) as f32;
-        let limit = if self.jumped { 2. } else { self.edit_step };
-        self.jumped = false;
+        let jump = std::mem::take(&mut self.jumped);
+        let limit = if jump { 2. } else { self.edit_step };
         for (i, part) in self.parts.iter_mut().enumerate() {
             let level = &self.controls.lanes[i];
+            self.fx[i].process(&level.fx, frame, self.beat, fraction, jump, part);
             let gain = self.ramps[i].step(level, self.fade) * edge;
             if let Some(table) = level.automation.get() {
                 self.ramps[i].automate(table, self.beat, fraction, limit, part);
@@ -757,6 +772,101 @@ mod tests {
         }
         let [l, r] = energy(&mut wet);
         assert!(l > 0.1 && (l - r).abs() < 1e-5);
+    }
+
+    #[test]
+    fn seeking_and_looping_reset_echoes_and_read_absolute_fx_points() {
+        use effects::{
+            Effect::Delay,
+            Param::{DelayMix, Division},
+        };
+        let score = Arc::new(
+            crate::compile(r#"setcpm(60);length(2);track("A",note("a4").gain(0.1));"#).unwrap(),
+        );
+        let mut mix = Mix::new();
+        let fx = &mut mix.entry("A".into()).or_default().fx;
+        fx.enabled.insert(Delay);
+        fx.values.insert(Division, 3.);
+        fx.curves.insert(
+            DelayMix,
+            vec![Point { beat: 0, value: 0. }, Point { beat: 4, value: 1. }],
+        );
+        let mut live = Renderer::new(
+            crate::samples::prepare(score, None, false).unwrap(),
+            8000,
+            &mix,
+            0.8,
+        );
+        let audible = |r: &mut Renderer| (0..1000).map(|_| r.render()[0].abs()).sum::<f32>() > 0.1;
+        assert!(audible(&mut live));
+        live.set_loop(Some(1..2));
+        for _ in 0..2 {
+            // Fully wet eighth-note delay at 240 BPM: one silent block, then echoes.
+            assert!(!audible(&mut live));
+            assert!(audible(&mut live));
+            for _ in 2000..8000 {
+                live.render();
+            }
+        }
+        live.set_loop(None);
+        live.seek_cycle(0);
+        assert!(audible(&mut live));
+    }
+
+    #[test]
+    fn live_rack_bypass_and_automation_do_not_restart_the_track() {
+        use effects::{
+            Effect::Compressor,
+            Param::{Makeup, Ratio},
+        };
+        let score = Arc::new(
+            crate::compile(r#"setcpm(60);length(2);track("A",note("c4").gain(0.1));"#).unwrap(),
+        );
+        let render = || {
+            Renderer::new(
+                crate::samples::prepare(score.clone(), None, false).unwrap(),
+                8000,
+                &Mix::new(),
+                0.8,
+            )
+        };
+        let mut dry = render();
+        let mut wet = render();
+        let compare = |dry: &mut Renderer, wet: &mut Renderer, factor: f32| {
+            let mut energy = 0.;
+            for frame in 0..512 {
+                let sample = dry.render()[0];
+                let got = wet.render()[0];
+                if frame > 160 {
+                    assert!((got - sample * factor).abs() < 1e-6);
+                    energy += sample.abs();
+                }
+            }
+            assert!(energy > 0.01);
+        };
+        compare(&mut dry, &mut wet, 1.);
+        let mut mix = Mix::new();
+        let fx = &mut mix.entry("A".into()).or_default().fx;
+        fx.enabled.insert(Compressor);
+        fx.values.insert(Ratio, 1.);
+        fx.values.insert(Makeup, 6.);
+        wet.controls.update_automation(&mix, Some("A"));
+        compare(&mut dry, &mut wet, 10f32.powf(6. / 20.));
+        mix.get_mut("A").unwrap().fx.curves.insert(
+            Makeup,
+            vec![Point {
+                beat: 0,
+                value: 12.,
+            }],
+        );
+        wet.controls.update_automation(&mix, Some("A"));
+        compare(&mut dry, &mut wet, 10f32.powf(12. / 20.));
+        mix.get_mut("A").unwrap().fx.curves.clear();
+        wet.controls.update_automation(&mix, Some("A"));
+        compare(&mut dry, &mut wet, 10f32.powf(6. / 20.));
+        mix.get_mut("A").unwrap().fx.enabled.clear();
+        wet.controls.update_automation(&mix, Some("A"));
+        compare(&mut dry, &mut wet, 1.);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Tidebox's score compiler, sample loader and stereo rendering engine.
 #![forbid(unsafe_code)]
 pub mod audio;
+pub mod effects;
 pub mod engine;
 pub mod export;
 pub mod pattern;

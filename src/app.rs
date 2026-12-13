@@ -9,6 +9,7 @@ mod theme;
 mod transport;
 use theme::*;
 mod automation;
+mod fx;
 mod mixer;
 mod regions;
 mod timeline;
@@ -98,6 +99,7 @@ pub struct Studio {
     lane_ends: Vec<Vec<f32>>,
     region_lanes: Vec<Vec<usize>>,
     automation: automation::Editor,
+    fx_panel: Option<fx::Panel>,
     region_dialog: Option<regions::Editor>,
     reveal_region: Option<usize>,
     meters: Vec<mixer::Meter>,
@@ -239,6 +241,7 @@ impl Studio {
             lane_ends: Vec::new(),
             region_lanes: Vec::new(),
             automation: automation::Editor::default(),
+            fx_panel: None,
             region_dialog: None,
             reveal_region: None,
             meters: Vec::new(),
@@ -396,6 +399,13 @@ impl Studio {
         self.message.clear();
         self.project_changed();
     }
+    fn track_automation_changed(&mut self, i: usize) {
+        self.project_changed();
+        let name = &self.score.tracks[i].name;
+        for (_, controls) in self.live.iter().chain(self.queued.iter()) {
+            controls.update_automation(&self.doc.mix, Some(name));
+        }
+    }
     fn mix_changed(&mut self) {
         self.project_changed();
         for (_, controls) in self.live.iter().chain(self.queued.iter()) {
@@ -415,6 +425,7 @@ impl Studio {
     fn modal_open(&self) -> bool {
         self.help
             || self.region_dialog.is_some()
+            || self.fx_panel.is_some()
             || self.confirm.is_some()
             || self.browser.is_some()
             || self.preview.is_some()
@@ -781,7 +792,8 @@ impl Studio {
         self.close_browser();
         self.preview = None;
         self.region_dialog = None;
-        self.automation = automation::Editor::default();
+        self.fx_panel = None;
+        self.automation = automation::Editor::from_mix(&self.doc.mix);
         self.zoom = 1.;
         self.clear_loop();
         self.diagnostic = None;
@@ -859,6 +871,10 @@ impl Studio {
         }
         if self.region_dialog.is_some() {
             self.show_regions(ctx);
+            return;
+        }
+        if self.fx_panel.is_some() {
+            self.effect_dialog(ctx);
             return;
         }
         if let Some(preview) = &mut self.preview {
@@ -1014,7 +1030,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                     });
                     ui.separator();
                     ui.label("Ruler: click to audition, drag to select cycles. Save ranges with Regions. Click a marker to select it for Loop or Export.");
-                    ui.label("Auto opens gain and pan curves. Click to add, drag to move, right-click to remove. Hold Shift to snap to cycles.");
+                    ui.label("FX opens track effects. Draw opens a parameter lane. Auto shows or hides automation. Click to add, drag to move, right-click to remove. Shift snaps to cycles.");
                     ui.label("In File, Restore last played source replaces the draft. Undo to reverse.");
                 }
                 }
@@ -1051,6 +1067,8 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                 self.preview = None;
             } else if self.region_dialog.is_some() {
                 self.region_dialog = None;
+            } else if self.fx_panel.is_some() {
+                self.fx_panel = None;
             } else if self.help {
                 self.help = false;
                 self.editor_state.focus = true;
@@ -1081,6 +1099,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                 self.close_browser();
                 self.preview = None;
                 self.region_dialog = None;
+                self.fx_panel = None;
                 self.help = false;
                 self.replace(Replace::Close, &ctx);
                 if self.closing {
@@ -1524,6 +1543,36 @@ mod tests {
         h.run();
         assert_eq!(h.state().doc.source, before);
     }
+    #[test]
+    fn rack_routes_edits_to_the_selected_track_without_changing_the_draft() {
+        let app = Studio::new(&egui::Context::default());
+        let draft = app.draft;
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        h.get_all_by_label("FX").nth(1).unwrap().click();
+        h.run();
+        assert!(!h.state().dirty);
+        h.get_all_by_label("Off").nth(1).unwrap().click();
+        h.run();
+        let app = h.state();
+        let name = &app.score.tracks[1].name;
+        assert!(
+            app.doc.mix[name]
+                .fx
+                .enabled
+                .contains(&tidebox::effects::Effect::Delay)
+        );
+        assert!(app.doc.mix["Glass"].fx.is_empty());
+        assert!(app.dirty);
+        assert_eq!(app.draft, draft);
+        h.get_all_by_label("Draw").next().unwrap().click();
+        h.run();
+        let app = h.state();
+        assert!(app.fx_panel.is_none() && app.automation.open(1));
+        assert_eq!(app.selected_track.as_ref(), Some(&app.score.tracks[1].name));
+        assert!(app.doc.mix[&app.score.tracks[1].name].fx.curves.is_empty());
+    }
+
     #[test]
     fn mixer_and_guard() {
         let mut app = Studio::new(&egui::Context::default());

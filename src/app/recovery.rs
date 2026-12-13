@@ -292,6 +292,8 @@ mod tests {
         });
         let lead = doc.mix.entry("Lead".into()).or_default();
         lead.solo = true;
+        lead.fx.enabled.insert(tidebox::effects::Effect::Reverb);
+        lead.fx.values.insert(tidebox::effects::Param::Decay, 3.);
         lead.gain_curve.push(tidebox::engine::Point {
             beat: 5,
             value: 0.25,
