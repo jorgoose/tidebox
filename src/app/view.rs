@@ -9,7 +9,7 @@ impl Studio {
             } else {
                 "Preparing"
             }
-        } else if self.queued.is_some() {
+        } else if !self.submitted.is_empty() {
             if newer {
                 "Queued · newer edits"
             } else {

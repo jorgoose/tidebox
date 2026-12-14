@@ -88,6 +88,12 @@ enum Reply {
     Exported(Result<PathBuf, String>),
 }
 type Playing = (u64, Arc<Controls>);
+struct Submission {
+    generation: u64,
+    draft: u64,
+    source: String,
+    controls: Arc<Controls>,
+}
 pub struct Studio {
     workspace: Workspace,
     hint: Option<&'static str>,
@@ -108,7 +114,6 @@ pub struct Studio {
     dirty: bool,
     recovery: Option<Recovery>,
     recovery_error: Option<String>,
-    pending_source: Option<String>,
     last_played: Option<String>,
     confirm: Option<Replace>,
     closing: bool,
@@ -121,7 +126,7 @@ pub struct Studio {
     running: bool,
     preparing: bool,
     live: Option<Playing>,
-    queued: Option<Playing>,
+    submitted: Vec<Submission>,
     audio: Option<Audio>,
     xruns: u64,
     warn_xrun: bool,
@@ -251,7 +256,6 @@ impl Studio {
             dirty: false,
             recovery: None,
             recovery_error: None,
-            pending_source: None,
             last_played: None,
             confirm: None,
             closing: false,
@@ -263,7 +267,7 @@ impl Studio {
             running: false,
             preparing: false,
             live: None,
-            queued: None,
+            submitted: Vec::new(),
             audio: None,
             xruns: 0,
             warn_xrun: false,
@@ -402,13 +406,23 @@ impl Studio {
     fn track_automation_changed(&mut self, i: usize) {
         self.project_changed();
         let name = &self.score.tracks[i].name;
-        for (_, controls) in self.live.iter().chain(self.queued.iter()) {
+        for controls in self
+            .live
+            .iter()
+            .map(|(_, controls)| controls)
+            .chain(self.submitted.iter().map(|s| &s.controls))
+        {
             controls.update_automation(&self.doc.mix, Some(name));
         }
     }
     fn mix_changed(&mut self) {
         self.project_changed();
-        for (_, controls) in self.live.iter().chain(self.queued.iter()) {
+        for controls in self
+            .live
+            .iter()
+            .map(|(_, controls)| controls)
+            .chain(self.submitted.iter().map(|s| &s.controls))
+        {
             controls.update(&self.doc.mix, self.doc.master);
         }
     }
@@ -453,8 +467,7 @@ impl Studio {
         self.running = false;
         self.live = None;
         self.meters.fill(mixer::Meter::default());
-        self.queued = None;
-        self.pending_source = None;
+        self.submitted.clear();
         self.live_draft = None;
         if let Some(a) = &mut self.audio {
             a.stop()
@@ -532,9 +545,8 @@ impl Studio {
             }
         };
         self.publish_loop();
+        self.reconcile_audio();
         self.generation += 1;
-        self.queued = None;
-        self.pending_source = None;
         self.requested = Some(self.draft);
         self.preparing = true;
         let audio = self.audio.as_mut().unwrap();
@@ -651,10 +663,14 @@ impl Studio {
                     }
                     match res {
                         Ok((r, source)) => {
-                            self.pending_source = Some(source);
                             r.controls.update(&self.doc.mix, self.doc.master);
                             r.controls.update_automation(&self.doc.mix, None);
-                            self.queued = Some((g, r.controls.clone()));
+                            self.submitted.push(Submission {
+                                generation: g,
+                                draft: rev,
+                                source,
+                                controls: r.controls.clone(),
+                            });
                             self.audio.as_mut().unwrap().submit(g, r);
                         }
                         Err(e) => {
@@ -695,19 +711,32 @@ impl Studio {
                 _ => (),
             }
         }
-        if let Some(a) = &mut self.audio {
-            a.poll();
-            if let Some((g, c)) = &self.queued
-                && *g == a.active()
-            {
-                self.score = c.score.clone();
+        self.reconcile_audio();
+    }
+    fn reconcile_audio(&mut self) {
+        let Some(audio) = &mut self.audio else { return };
+        audio.poll();
+        // Read settlement before activity: an applied revision publishes active
+        // before settlement, so seeing settlement guarantees active is current.
+        let settled = audio.settled();
+        let active = audio.active();
+        if active != 0 {
+            if let Some(index) = self.submitted.iter().position(|s| s.generation == active) {
+                let next = self.submitted.remove(index);
+                if next.generation == self.generation {
+                    self.requested = None;
+                }
+                self.score = next.controls.score.clone();
                 self.score_installed();
-                self.live = self.queued.take();
-                self.last_played = self.pending_source.take();
-                self.live_draft = self.requested.take();
+                self.live = Some((next.generation, next.controls));
+                self.last_played = Some(next.source);
+                self.live_draft = Some(next.draft);
                 self.running = true;
             }
+            self.submitted.retain(|s| s.generation > active);
         }
+        self.submitted
+            .retain(|s| s.generation > settled || s.generation == active);
     }
     fn save(&mut self, as_new: bool, ctx: &egui::Context) -> bool {
         let path = if as_new || self.path.is_none() {
@@ -1197,7 +1226,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
             );
         }
         if self.running
-            || self.queued.is_some()
+            || !self.submitted.is_empty()
             || self.audio.as_ref().is_some_and(Audio::previewing)
             || self.recording() != RecordingState::Idle
         {
@@ -1221,6 +1250,38 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
+    use tidebox::{audio::Callback, engine::Mix};
+
+    const SRC_B: &str = r#"setcpm(30);length(4);track("Bravo",note("c4"));"#;
+    const SRC_C: &str = r#"setcpm(30);length(4);track("Charlie",note("e4"));"#;
+
+    fn renderer_for(source: &str, rate: u32) -> Box<Renderer> {
+        let score = compile(source).unwrap();
+        let prepared = samples::prepare(score.into(), None, false).unwrap();
+        Box::new(Renderer::new(prepared, rate, &Mix::new(), 0.8))
+    }
+    fn offline_audio(app: &mut Studio, rate: u32) -> Callback {
+        let (audio, callback) = Audio::pair(rate);
+        app.audio = Some(audio);
+        callback
+    }
+    fn queue_ready(app: &mut Studio, generation: u64, draft: u64, source: &str) -> Arc<Controls> {
+        app.generation = generation;
+        app.requested = Some(draft);
+        app.preparing = true;
+        app.audio.as_mut().unwrap().request(generation);
+        let renderer = renderer_for(source, 8000);
+        let controls = renderer.controls.clone();
+        app.tx
+            .send(Reply::Ready(
+                generation,
+                draft,
+                Ok((renderer, source.into())),
+            ))
+            .unwrap();
+        app.poll(&egui::Context::default());
+        controls
+    }
     #[test]
     fn examples() {
         for (name, s) in EXAMPLES {
@@ -1455,11 +1516,176 @@ mod tests {
     fn stopping_before_promotion_keeps_acknowledged_source() {
         let mut app = Studio::new(&egui::Context::default());
         app.last_played = Some("old".into());
-        app.pending_source = Some("queued".into());
+        app.submitted.push(Submission {
+            generation: 1,
+            draft: app.draft,
+            source: "queued".into(),
+            controls: renderer_for(FOUR, 8000).controls.clone(),
+        });
         app.requested = Some(app.draft);
         app.stop();
-        assert!(app.pending_source.is_none());
+        assert!(app.submitted.is_empty());
         app.restore_played(&egui::Context::default());
+        assert_eq!(app.doc.source, "old");
+    }
+    #[test]
+    fn promoted_revision_survives_failed_superseding_request() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft_b = app.draft;
+        let controls_b = queue_ready(&mut app, 1, draft_b, SRC_B);
+        assert_eq!(app.submitted.len(), 1);
+        assert!(app.live.is_none());
+        assert_eq!(app.audio.as_ref().unwrap().active(), 0);
+
+        // The callback promotes B after the UI poll but before Apply C.
+        callback.fill(&mut [0f32; 128], 1);
+        assert_eq!(app.audio.as_ref().unwrap().active(), 1);
+        assert!(app.live.is_none());
+
+        app.doc.source = "broken!".into();
+        app.source_changed();
+        let draft_c = app.draft;
+        app.play_from(&ctx, 0);
+        let generation_c = app.generation;
+        app.tx
+            .send(Reply::Ready(generation_c, draft_c, Err("bad C".into())))
+            .unwrap();
+        app.poll(&ctx);
+
+        let live = app.live.as_ref().expect("B acknowledged");
+        assert_eq!(live.0, 1);
+        assert!(Arc::ptr_eq(&live.1, &controls_b));
+        assert!(Arc::ptr_eq(&app.score, &controls_b.score));
+        assert_eq!(app.score.tracks.len(), 1);
+        assert_eq!(app.score.tracks[0].name, "Bravo");
+        assert_eq!(app.meters.len(), app.score.tracks.len() + 1);
+        assert_eq!(app.last_played.as_deref(), Some(SRC_B));
+        assert_eq!(app.live_draft, Some(draft_b));
+        assert!(app.running);
+        assert!(app.diagnostic.is_some());
+        let mut h = Harness::new_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        h.get_by_label("Playing previous revision");
+        assert_eq!(h.state().score.tracks[0].name, "Bravo");
+        let ctx = h.ctx.clone();
+        h.state_mut().restore_played(&ctx);
+        assert_eq!(h.state().doc.source, SRC_B);
+    }
+    #[test]
+    fn superseded_queued_revisions_never_become_live() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft_b = app.draft;
+        let _controls_b = queue_ready(&mut app, 1, draft_b, SRC_B);
+        assert_eq!(app.submitted.len(), 1);
+
+        app.doc.source = "broken!".into();
+        app.source_changed();
+        let draft_c = app.draft;
+        app.play_from(&ctx, 0);
+        let generation_c = app.generation;
+        assert_eq!(app.submitted.len(), 1);
+        let renderer_c = renderer_for(SRC_C, 8000);
+        let controls_c = renderer_c.controls.clone();
+        app.tx
+            .send(Reply::Ready(
+                generation_c,
+                draft_c,
+                Ok((renderer_c, SRC_C.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.submitted.len(), 2);
+
+        callback.fill(&mut [0f32; 128], 1);
+        assert_eq!(app.audio.as_ref().unwrap().active(), generation_c);
+        app.poll(&ctx);
+
+        assert!(app.submitted.is_empty());
+        let live = app.live.as_ref().expect("C acknowledged");
+        assert_eq!(live.0, generation_c);
+        assert!(Arc::ptr_eq(&live.1, &controls_c));
+        assert_eq!(app.score.tracks[0].name, "Charlie");
+        assert_eq!(app.last_played.as_deref(), Some(SRC_C));
+        assert_eq!(app.live_draft, Some(draft_c));
+        assert!(app.running);
+    }
+    #[test]
+    fn superseded_queued_revision_drops_without_restoring() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft_b = app.draft;
+        let _controls_b = queue_ready(&mut app, 1, draft_b, SRC_B);
+        assert_eq!(app.submitted.len(), 1);
+
+        app.doc.source = "broken!".into();
+        app.source_changed();
+        let draft_c = app.draft;
+        app.play_from(&ctx, 0);
+        let generation_c = app.generation;
+        app.tx
+            .send(Reply::Ready(generation_c, draft_c, Err("bad C".into())))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.submitted.len(), 1);
+
+        callback.fill(&mut [0f32; 128], 1);
+        assert_eq!(app.audio.as_ref().unwrap().active(), 0);
+        assert!(app.audio.as_ref().unwrap().settled() >= 1);
+        app.poll(&ctx);
+
+        assert!(app.submitted.is_empty());
+        assert!(app.live.is_none());
+        assert!(!app.running);
+        assert!(app.last_played.is_none());
+        assert_eq!(app.score.tracks[0].name, "Glass");
+    }
+    #[test]
+    fn stopped_and_late_revisions_do_not_restore_playback() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.last_played = Some("old".into());
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft_b = app.draft;
+        let _controls_b = queue_ready(&mut app, 1, draft_b, SRC_B);
+        callback.fill(&mut [0f32; 128], 1);
+        assert_eq!(app.audio.as_ref().unwrap().active(), 1);
+        assert!(app.live.is_none());
+
+        app.stop();
+        assert!(app.submitted.is_empty() && app.live.is_none() && !app.running);
+        app.poll(&ctx);
+        assert!(app.submitted.is_empty() && app.live.is_none() && !app.running);
+        assert_eq!(app.last_played.as_deref(), Some("old"));
+
+        app.tx
+            .send(Reply::Ready(
+                1,
+                draft_b,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert!(app.submitted.is_empty() && app.live.is_none() && !app.running);
+        assert_eq!(app.last_played.as_deref(), Some("old"));
+
+        callback.fill(&mut [0f32; 128], 1);
+        assert_eq!(app.audio.as_ref().unwrap().active(), 0);
+        app.poll(&ctx);
+        assert!(app.live.is_none() && !app.running);
+        app.restore_played(&ctx);
         assert_eq!(app.doc.source, "old");
     }
     #[test]

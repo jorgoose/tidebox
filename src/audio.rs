@@ -52,6 +52,7 @@ impl Profile {
 struct Clock {
     profile: Profile,
     active: AtomicU64,
+    settled: AtomicU64,
     wanted: AtomicU64,
     position: AtomicU64,
     lost: AtomicBool,
@@ -61,7 +62,8 @@ struct Clock {
     region: AtomicU64,
     preview: AtomicU64,
 }
-struct Callback {
+#[doc(hidden)]
+pub struct Callback {
     rate: u32,
     profiling: bool,
     tap: recording::Tap,
@@ -109,6 +111,7 @@ impl Callback {
                 .into_iter()
                 .flatten()
             {
+                self.clock.settled.fetch_max(r.number, AcqRel);
                 self.retire(r)
             }
             self.ordinal = 0;
@@ -140,6 +143,7 @@ impl Callback {
         }
         while let Ok(r) = self.ready.pop() {
             if let Some(old) = self.pending.replace(r) {
+                self.clock.settled.fetch_max(old.number, AcqRel);
                 self.retire(old)
             }
         }
@@ -149,6 +153,7 @@ impl Callback {
             .is_some_and(|r| r.number != self.clock.wanted.load(Acquire))
         {
             let stale = self.pending.take().unwrap();
+            self.clock.settled.fetch_max(stale.number, AcqRel);
             self.retire(stale)
         }
     }
@@ -156,6 +161,7 @@ impl Callback {
         if self.pending.is_some() && self.current.as_ref().is_none_or(|r| r.renderer.boundary()) {
             let mut next = self.pending.take().unwrap();
             if next.number == self.clock.wanted.load(Acquire) {
+                let number = next.number;
                 next.renderer.set_loop(unpack(self.region));
                 if let Some(old) = &self.current {
                     next.renderer.start_cycle(self.ordinal, Some(&old.renderer));
@@ -170,8 +176,10 @@ impl Callback {
                 self.left = self.fade;
                 self.clock
                     .active
-                    .store(self.current.as_ref().unwrap().number, Release)
+                    .store(self.current.as_ref().unwrap().number, Release);
+                self.clock.settled.fetch_max(number, AcqRel);
             } else {
+                self.clock.settled.fetch_max(next.number, AcqRel);
                 self.retire(next)
             }
         }
@@ -221,7 +229,8 @@ impl Callback {
         }
         pair
     }
-    fn fill<T: SizedSample + FromSample<f32>>(&mut self, buf: &mut [T], channels: usize) {
+    #[doc(hidden)]
+    pub fn fill<T: SizedSample + FromSample<f32>>(&mut self, buf: &mut [T], channels: usize) {
         let started = self.profiling.then(std::time::Instant::now);
         self.tap.begin();
         self.begin();
@@ -269,7 +278,8 @@ pub struct Audio {
     next_preview: Option<Audition>,
 }
 impl Audio {
-    fn pair(rate: u32) -> (Self, Callback) {
+    #[doc(hidden)]
+    pub fn pair(rate: u32) -> (Self, Callback) {
         let (recorder, tap) = recording::pair(rate as usize * 2);
         let (tx, rx) = RingBuffer::new(CAPACITY);
         let (back, done) = RingBuffer::new(CAPACITY);
@@ -358,13 +368,21 @@ impl Audio {
         Ok(audio)
     }
     pub fn request(&mut self, number: u64) {
+        if let Some(old) = self.latest.take() {
+            self.clock.settled.fetch_max(old.number, AcqRel);
+        }
         self.clock.wanted.store(number, Release);
-        self.latest = None
     }
     pub fn submit(&mut self, number: u64, renderer: Box<Renderer>) {
         if number == self.clock.wanted.load(Acquire) {
-            self.latest = Some(Revision { number, renderer });
+            if let Some(old) = self.latest.replace(Revision { number, renderer })
+                && old.number != number
+            {
+                self.clock.settled.fetch_max(old.number, AcqRel);
+            }
             self.poll()
+        } else {
+            self.clock.settled.fetch_max(number, AcqRel);
         }
     }
     pub fn poll(&mut self) {
@@ -428,6 +446,10 @@ impl Audio {
     pub fn active(&self) -> u64 {
         self.clock.active.load(Acquire)
     }
+    /// Highest revision the callback will never apply later (applied or rejected).
+    pub fn settled(&self) -> u64 {
+        self.clock.settled.load(Acquire)
+    }
     pub fn position(&self) -> u64 {
         self.clock.position.load(Acquire)
     }
@@ -459,6 +481,43 @@ mod tests {
         callback.profiling = true;
         callback.fill(&mut [0f32; 96], 2);
         assert_eq!(p.calls.load(Relaxed), 3);
+    }
+    #[test]
+    fn settled_tracks_applied_rejected_and_dropped_revisions() {
+        let (mut a, mut cb) = Audio::pair(48000);
+        a.request(1);
+        a.submit(1, make(30));
+        assert_eq!(a.settled(), 0);
+        cb.fill(&mut [0f32; 2], 1);
+        assert_eq!((a.active(), a.settled()), (1, 1));
+
+        a.request(2);
+        a.submit(2, make(60));
+        a.request(3);
+        cb.fill(&mut [0f32; 2], 1);
+        assert_eq!((a.active(), a.settled()), (1, 2));
+
+        let (mut a, mut cb) = Audio::pair(48000);
+        for n in 1..=CAPACITY as u64 {
+            a.request(n);
+            a.submit(n, make(30));
+        }
+        a.request(7);
+        a.submit(7, make(30));
+        a.request(8);
+        assert_eq!(a.settled(), 7);
+        cb.fill(&mut [0f32; 2], 1);
+        assert_eq!((a.active(), a.settled()), (0, 7));
+
+        let (mut a, mut cb) = Audio::pair(48000);
+        a.request(1);
+        a.submit(1, make(30));
+        cb.fill(&mut [0f32; 2], 1);
+        a.request(2);
+        a.submit(2, make(30));
+        a.stop();
+        cb.fill(&mut [0f32; 2], 1);
+        assert_eq!((a.active(), a.settled()), (0, 2));
     }
     #[test]
     fn boundaries_and_late_results() {

@@ -159,7 +159,7 @@ impl Studio {
                 Stroke::new(2., TEAL),
             );
         }
-        if self.queued.is_some() {
+        if !self.submitted.is_empty() {
             p.vline(
                 clock.right() - 5.,
                 y - 16. ..=y + 16.,
