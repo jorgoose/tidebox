@@ -119,6 +119,7 @@ impl Editor {
         name: &str,
         fader: &mut Fader,
     ) -> bool {
+        let colors = palette(ui.visuals().dark_mode);
         let mut changed = false;
         let effects = self.effects.get(name).map_or(&[][..], Vec::as_slice);
         let lanes = effects
@@ -234,11 +235,15 @@ impl Editor {
                     .map(|p| hit(p, points).map_or_else(|| point(p, cycles), |j| points[j]))
             });
             let empty = points.is_empty();
-            let ink = accent(i);
+            let ink = colors.track(i);
             let paint = ui.painter().with_clip_rect(visible);
-            paint.rect_filled(rect, 0., WELL.gamma_multiply(0.62));
-            paint.hline(visible.x_range(), top, Stroke::new(1., LINE));
-            paint.hline(visible.x_range(), rect.center().y, Stroke::new(1., CONTROL));
+            paint.rect_filled(rect, 0., colors.field.gamma_multiply(0.62));
+            paint.hline(visible.x_range(), top, Stroke::new(1., colors.line));
+            paint.hline(
+                visible.x_range(),
+                rect.center().y,
+                Stroke::new(1., colors.subtle),
+            );
             let points = &points[..points.partition_point(|p| p.beat <= grid.beats)];
             let left = points
                 .partition_point(|p| grid.x(p.beat) < visible.left())
@@ -255,20 +260,20 @@ impl Editor {
                 }
                 for p in &points[left..right] {
                     paint.circle_filled(pos(*p), 4., ink);
-                    paint.circle_filled(pos(*p), 2., WELL);
+                    paint.circle_filled(pos(*p), 2., colors.field);
                 }
             }
             if let Some(p) = cursor {
-                paint.vline(pos(p).x, rect.y_range(), Stroke::new(1., GOLD));
-                paint.circle_filled(pos(p), 4., GOLD);
+                paint.vline(pos(p).x, rect.y_range(), Stroke::new(1., colors.warning));
+                paint.circle_filled(pos(p), 4., colors.warning);
             }
             let gutter = ui.painter().with_clip_rect(grid.labels);
             let label = Rect::from_min_size(
                 pos2(grid.labels.left(), top),
                 vec2(grid.labels.width(), HEIGHT),
             );
-            gutter.rect_filled(label, 0., PANEL);
-            gutter.hline(label.x_range(), top, Stroke::new(1., LINE));
+            gutter.rect_filled(label, 0., colors.surface);
+            gutter.hline(label.x_range(), top, Stroke::new(1., colors.line));
             let (title, scale) = match parameter {
                 Parameter::Gain => ("Gain", "0 – 2×"),
                 Parameter::Pan => ("Pan", "Up R  ·  Down L"),
@@ -293,7 +298,7 @@ impl Editor {
                     Align2::LEFT_CENTER,
                     format!("{time}  {}", parameter.label(p.value)),
                     FontId::proportional(12.),
-                    GOLD,
+                    colors.warning,
                 );
             } else {
                 gutter.text(
@@ -301,7 +306,7 @@ impl Editor {
                     Align2::LEFT_CENTER,
                     scale,
                     FontId::proportional(12.),
-                    MUTED,
+                    colors.muted,
                 );
             }
             if let Parameter::Fx(p) = parameter {

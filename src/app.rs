@@ -158,12 +158,20 @@ pub struct Studio {
     loop_enabled: bool,
     drag_origin: Option<usize>,
 }
-fn modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
+fn modal(ctx: &egui::Context, id: &'static str, body: impl FnOnce(&mut Ui)) {
+    let frame = egui::Frame::window(&ctx.style_of(ctx.theme())).inner_margin(14);
     egui::Modal::new(egui::Id::unique(id))
-        .frame(egui::Frame::window(&ctx.style_of(ctx.theme())).inner_margin(16))
+        .frame(frame)
+        .show(ctx, |ui| {
+            let p = palette(ui.visuals().dark_mode);
+            let inactive = &mut ui.visuals_mut().widgets.inactive;
+            inactive.weak_bg_fill = p.hover;
+            inactive.bg_stroke = egui::Stroke::new(1., p.line);
+            body(ui);
+        });
 }
-fn primary(text: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(text).strong().color(BG)).fill(TEAL)
+fn primary<'a>(p: &Palette, text: &'a str) -> egui::Button<'a> {
+    egui::Button::new(egui::RichText::new(text).strong().color(p.on_accent)).fill(p.accent)
 }
 // add_sized/put center short labels; reserve the column even when its text is short.
 fn column_label(
@@ -185,6 +193,7 @@ fn footer(ui: &mut Ui, actions: impl FnOnce(&mut Ui)) {
 }
 impl ExportPreview {
     fn scope(&mut self, ui: &mut Ui) -> Option<Range<usize>> {
+        let p = palette(ui.visuals().dark_mode);
         let selected = self
             .selection
             .clone()
@@ -217,12 +226,12 @@ impl ExportPreview {
                 ));
             }
             Err(error) => {
-                ui.colored_label(RED, error);
+                ui.colored_label(p.danger, error);
             }
         }
         match &selected {
             None => ui.weak("Drag the arrangement ruler to select cycles."),
-            Some(Err(error)) => ui.colored_label(RED, error),
+            Some(Err(error)) => ui.colored_label(p.danger, error),
             Some(Ok(_)) if self.selected_only => {
                 ui.weak("Exact crop · Earlier audio is processed but not saved.")
             }
@@ -920,11 +929,12 @@ impl Studio {
         if let Some(preview) = &mut self.preview {
             let mut render = None;
             let mut cancel = false;
-            modal(ctx, "export").show(ctx, |ui| {
+            modal(ctx, "export", |ui| {
+                let p = palette(ui.visuals().dark_mode);
                 ui.set_width(480.);
                 ui.heading("Export current draft");
                 if self.running && self.live_draft != Some(self.draft) {
-                    ui.colored_label(GOLD, "Draft differs from playback");
+                    ui.colored_label(p.warning, "Draft differs from playback");
                 }
                 let cycles = preview.scope(ui);
                 let snapshot = &preview.snapshot;
@@ -953,7 +963,7 @@ impl Studio {
                 }
                 footer(ui, |ui| {
                     let ready = cycles.is_some() && self.destination.is_some();
-                    if ui.add_enabled(ready, primary("Render")).clicked() {
+                    if ui.add_enabled(ready, primary(p, "Render")).clicked() {
                         render = cycles;
                     }
                     cancel = ui.button("Cancel").clicked();
@@ -979,21 +989,22 @@ impl Studio {
             }
         }
         if let Some(action) = self.confirm {
-            modal(ctx, "save?").show(ctx, |ui| {
+            modal(ctx, "save?", |ui| {
+                let p = palette(ui.visuals().dark_mode);
                 ui.set_width(416.);
                 ui.heading("Save changes?");
                 ui.add(egui::Label::new(self.name()).truncate())
                     .on_hover_text(self.name());
                 ui.weak("Discard loses unsaved score, mix, automation and region changes.");
                 footer(ui, |ui| {
-                    if ui.add(primary("Save")).clicked() {
+                    if ui.add(primary(p, "Save")).clicked() {
                         self.confirm = None;
                         if self.save(false, ctx) {
                             self.proceed(action, ctx)
                         }
                     }
                     if ui
-                        .button(egui::RichText::new("Discard").color(RED))
+                        .button(egui::RichText::new("Discard").color(p.danger))
                         .clicked()
                     {
                         self.confirm = None;
@@ -1012,12 +1023,16 @@ impl Studio {
         if !self.help {
             return;
         }
-        modal(ctx,"reference").show(ctx,|ui|{
+        modal(ctx, "reference", |ui| {
+            let p = palette(ui.visuals().dark_mode);
             ui.set_width(620.);
             ui.heading("Pattern reference");
-            ui.horizontal(|ui|{
-                for (i,name) in ["Patterns","Mix & samples","Shortcuts"].iter().enumerate() {
-                    ui.selectable_value(&mut self.reference,i,*name);
+            ui.horizontal(|ui| {
+                for (i, name) in ["Patterns", "Mix & samples", "Shortcuts"]
+                    .iter()
+                    .enumerate()
+                {
+                    ui.selectable_value(&mut self.reference, i, *name);
                 }
             });
             ui.separator();
@@ -1073,10 +1088,21 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                     ui.label("Ruler: click to audition, drag to select cycles. Save ranges with Regions. Click a marker to select it for Loop or Export.");
                     ui.label("FX opens track effects. Draw opens a parameter lane. Auto shows or hides automation. Click to add, drag to move, right-click to remove. Shift snaps to cycles.");
                     ui.label("In File, Restore last played source replaces the draft. Undo to reverse.");
+                    ui.collapsing("Font licenses", |ui| {
+                        ui.strong("IBM Plex Sans");
+                        ui.add(egui::Label::new(include_str!("../assets/fonts/ibm-plex-sans/license.txt")).wrap());
+                        ui.strong("Lilex");
+                        ui.add(egui::Label::new(include_str!("../assets/fonts/lilex/OFL.txt")).wrap());
+                    });
                 }
                 }
             });
-            footer(ui,|ui|if ui.add(primary("Close")).clicked(){self.help=false;self.editor_state.focus=true;});
+            footer(ui, |ui| {
+                if ui.add(primary(p, "Close")).clicked() {
+                    self.help = false;
+                    self.editor_state.focus = true;
+                }
+            });
         });
     }
     fn pane(&mut self, ui: &mut Ui, view: Workspace) {
@@ -1090,6 +1116,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
         }
     }
     fn draw(&mut self, ui: &mut Ui) {
+        let p = palette(ui.visuals().dark_mode);
         let ctx = ui.ctx().clone();
         let was_closing = self.closing;
         self.hint = None;
@@ -1178,23 +1205,23 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
         }
         Panel::top("top")
             .resizable(false)
-            .exact_size(60.)
-            .frame(egui::Frame::NONE.fill(RAIL))
+            .exact_size(40.)
+            .frame(egui::Frame::NONE.fill(p.chrome))
             .show(ui, |ui| self.top(ui));
         if self.performance.visible {
             Panel::top("scenes")
                 .resizable(false)
-                .exact_size(42.)
+                .exact_size(36.)
                 .frame(
                     egui::Frame::NONE
-                        .fill(PANEL)
-                        .inner_margin(egui::Margin::symmetric(10, 4)),
+                        .fill(p.surface)
+                        .inner_margin(egui::Margin::symmetric(8, 3)),
                 )
                 .show(ui, |ui| self.scene_strip(ui));
         }
         let mut rail = Panel::bottom("feedback")
-            .exact_size(28.)
-            .frame(egui::Frame::NONE.fill(RAIL))
+            .exact_size(26.)
+            .frame(egui::Frame::NONE.fill(p.chrome))
             .show(ui, |ui| {
                 ui.new_child(
                     egui::UiBuilder::new()
@@ -1206,7 +1233,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
         let view = self.workspace;
         if matches!(view, Workspace::Split | Workspace::Mix) {
             Panel::bottom("bottom")
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 4)))
+                .frame(egui::Frame::NONE.fill(p.canvas))
                 .resizable(true)
                 .default_size(220.)
                 .size_range(144. ..=(ui.available_height() - 264.).max(144.))
@@ -1214,15 +1241,15 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
         }
         if view == Workspace::Split {
             Panel::right("right")
-                .frame(egui::Frame::NONE.fill(PANEL).inner_margin(8))
+                .frame(egui::Frame::NONE.fill(p.surface))
                 .resizable(true)
                 .default_size(272.)
                 .size_range(240. ..=(ui.available_width() - 520.).clamp(240., 420.))
                 .show(ui, |ui| self.pane(ui, Workspace::Mix));
         }
-        let mut frame = egui::Frame::NONE.inner_margin(8);
+        let mut frame = egui::Frame::NONE;
         if view == Workspace::Mix {
-            frame.fill = PANEL;
+            frame.fill = p.surface;
         }
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.pane(
@@ -1263,8 +1290,8 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
 }
 impl eframe::App for Studio {
     // Use the existing framebuffer clear as the score and arrangement canvas.
-    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        BG.to_normalized_gamma_f32()
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        palette(visuals.dark_mode).canvas.to_normalized_gamma_f32()
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.draw(ui)
@@ -1792,6 +1819,98 @@ mod tests {
         app.restore_played(&ctx);
         assert_eq!(app.doc.source, "old");
     }
+    #[test]
+    fn system_theme_refreshes_score_inks_without_disturbing_the_workspace() {
+        use egui::Theme::{Dark, Light};
+        use egui::text::{CCursor, CCursorRange};
+        const SOURCE: &str = "// λ\ntrack(\"A\",note(\"c4\").gain(0.5));";
+        let mut app = Studio::new(&egui::Context::default());
+        app.load_document(
+            Project::new(SOURCE),
+            Some(format!("{}.tide", "λé".repeat(80)).into()),
+        );
+        let score = app.score.clone();
+        app.performance.visible = true;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(960., 640.))
+            .with_context_setup(theme::install)
+            .build_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        let ctx = h.ctx.clone();
+        ctx.set_theme(egui::ThemePreference::System);
+        h.run();
+        let stop = h.get_by_label("Stop").rect();
+        let selection = CCursorRange::two(CCursor::new(5), CCursor::new(10));
+        h.state_mut().select(&ctx, selection, true);
+        h.state_mut().open_search(&ctx, true);
+        h.state_mut().running = true;
+        h.state_mut().progress = Some(100);
+        let layout = |app: &Studio| app.editor_state.layout.as_ref().unwrap().galley.clone();
+        let luminance = |color: Color32| {
+            let c = egui::Rgba::from(color);
+            0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+        };
+        for system in [Some(Dark), Some(Light), Some(Dark), None] {
+            h.input_mut().system_theme = system;
+            h.step();
+            let expected = system.unwrap_or(Dark);
+            let p = palette(expected == Dark);
+            assert_eq!(ctx.theme(), expected);
+            let visuals = &ctx.style_of(expected).visuals;
+            assert_eq!(
+                eframe::App::clear_color(h.state(), visuals),
+                p.canvas.to_normalized_gamma_f32()
+            );
+            let galley = layout(h.state());
+            assert_eq!(galley.text(), SOURCE);
+            for (token, ink) in [("gain", p.call), ("\"c4\"", p.string)] {
+                let section = galley
+                    .job
+                    .sections
+                    .iter()
+                    .find(|s| {
+                        &SOURCE[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)]
+                            == token
+                    })
+                    .unwrap();
+                assert_eq!(section.format.color, ink);
+                let a = luminance(ink);
+                let b = luminance(p.canvas);
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
+            }
+            assert!(Arc::ptr_eq(&score, &h.state().score));
+            assert_eq!(h.state().doc.source, SOURCE);
+            assert_eq!(h.state().editor_state.last, Some(selection));
+            assert!(h.state().search_focused(&ctx));
+            assert_eq!(stop, h.get_by_label("Stop").rect());
+            let mut right = 0.;
+            for name in [
+                "File",
+                "Examples",
+                "View",
+                "Scenes",
+                "Apply",
+                "Stop",
+                "Record",
+                "Samples",
+                "Export 100%",
+            ] {
+                let rect = h.get_by_label(name).rect();
+                assert!(
+                    rect.left() >= right && rect.right() <= 960.,
+                    "{name}: {rect:?}"
+                );
+                right = rect.right();
+            }
+            let editor = h.get_by_label("Score").rect();
+            assert!(editor.top() >= h.get_by_label("Replace all").rect().bottom());
+            assert!(editor.right() <= h.get_by_label("Master").rect().left());
+            assert!(editor.bottom() <= h.get_by_label("Arrangement").rect().top());
+            h.input_mut().system_theme = system;
+            h.step();
+            assert!(Arc::ptr_eq(&galley, &layout(h.state())));
+        }
+    }
+
     #[test]
     fn layout_cache_and_transport_stay_in_sync() {
         let mut app = Studio::new(&egui::Context::default());

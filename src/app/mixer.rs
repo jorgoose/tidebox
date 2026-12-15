@@ -24,8 +24,9 @@ impl Meter {
         };
     }
     fn draw(self, ui: &Ui, rect: Rect, vertical: bool) {
+        let colors = palette(ui.visuals().dark_mode);
         let p = ui.painter();
-        p.rect_filled(rect, 1., WELL);
+        p.rect_filled(rect, 1., colors.field);
         let length = if vertical {
             rect.height()
         } else {
@@ -54,11 +55,11 @@ impl Meter {
                 bar,
                 0.,
                 if self.over() && i >= 28 {
-                    RED
+                    colors.danger
                 } else if i >= 24 {
-                    GOLD
+                    colors.warning
                 } else {
-                    TEAL
+                    colors.success
                 },
             );
         }
@@ -78,8 +79,7 @@ impl Studio {
     pub(super) fn mixer(&mut self, ui: &mut Ui) {
         let vertical = self.workspace == Workspace::Mix;
         let tracks = self.score.tracks.len();
-        ui.horizontal(|ui| {
-            ui.heading("Mixer");
+        pane_header(ui, "Mixer", |ui| {
             ui.weak(if tracks == 1 {
                 "1 track".into()
             } else {
@@ -89,7 +89,7 @@ impl Studio {
                 self.expand_button(ui, Workspace::Mix)
             });
         });
-        ui.separator();
+
         let solo = self.any_solo();
         let mut changed = false;
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -159,21 +159,30 @@ impl Studio {
         }
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(index).max_rect(rect));
         let ui = &mut child;
+        let colors = palette(ui.visuals().dark_mode);
         let meter = self.meters[index.map_or(0, |i| i + 1)];
-        let tint = index.map_or(TEXT, accent);
+        let tint = index.map_or(colors.text, |i| colors.track(i));
         let p = ui.painter().clone();
-        if selected || index.is_none() {
-            p.rect_filled(rect, 0., if selected { CONTROL } else { RAIL });
+        if selected {
+            p.rect_filled(rect, 0., tint.gamma_multiply(0.10));
         }
         let w = size.x;
         let h = size.y;
         let slot = |x, y, w, h| Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h));
         if vertical {
-            p.rect_filled(slot(0., 0., w, 3.), 0., tint);
-            p.vline(rect.right() - 1., rect.y_range(), Stroke::new(1., LINE));
+            p.rect_filled(slot(0., 0., w, 2.), 0., tint);
+            p.vline(
+                rect.right() - 1.,
+                rect.y_range(),
+                Stroke::new(1., colors.line),
+            );
         } else {
-            p.rect_filled(slot(0., 0., 3., h), 0., tint);
-            p.hline(rect.x_range(), rect.bottom() - 1., Stroke::new(1., LINE));
+            p.rect_filled(slot(0., 0., 2., h), 0., tint);
+            p.hline(
+                rect.x_range(),
+                rect.bottom() - 1.,
+                Stroke::new(1., colors.line),
+            );
         }
         let inset = (h - 54.) * 0.25;
         if !vertical {
@@ -203,15 +212,15 @@ impl Studio {
                 ""
             };
             let label = RichText::new(format!("{:02}  {name}", i + 1))
-                .color(tint)
-                .strong();
+                .color(colors.text)
+                .size(13.);
             let button = if vertical {
                 Button::new(label)
             } else {
                 Button::new((label, egui::Atom::grow()))
             };
             let r = ui
-                .put(title, button.frame(false).truncate())
+                .put(title, button.frame_when_inactive(false).truncate())
                 .on_hover_ui(|ui| {
                     ui.label(name);
                     if !state.is_empty() {
@@ -231,7 +240,7 @@ impl Studio {
             let fx = if f.fx.enabled.is_empty() {
                 Button::new(label)
             } else {
-                Button::new(label.color(BG)).fill(tint)
+                active_button(label, tint)
             }
             .wrap_mode(egui::TextWrapMode::Extend);
             let response = ui
@@ -245,8 +254,8 @@ impl Studio {
                 clicked = true;
             }
             for (j, (value, key, color, help)) in [
-                (&mut f.mute, "M", RED, "Mute · Alt+M"),
-                (&mut f.solo, "S", GOLD, "Solo · Alt+S"),
+                (&mut f.mute, "M", colors.danger, "Mute · Alt+M"),
+                (&mut f.solo, "S", colors.warning, "Solo · Alt+S"),
             ]
             .into_iter()
             .enumerate()
@@ -257,9 +266,9 @@ impl Studio {
                     slot(w - 66. + 32. * j as f32, inset + 1., 28., 22.)
                 };
                 let button = if *value {
-                    Button::new(RichText::new(key).strong().color(BG)).fill(color)
+                    active_button(RichText::new(key).strong(), color)
                 } else {
-                    Button::new(key).fill(if selected { RAIL } else { CONTROL })
+                    Button::new(key)
                 };
                 let response = ui.put(r, button).on_hover_text(help);
                 if response.hovered() || response.has_focus() {
@@ -304,7 +313,7 @@ impl Studio {
                 egui::Align2::CENTER_CENTER,
                 "OVER",
                 egui::FontId::monospace(12.),
-                RED,
+                colors.danger,
             );
         }
         ui.spacing_mut().slider_width = if vertical {
@@ -314,12 +323,12 @@ impl Studio {
         };
         let mut rail = ui.new_child(egui::UiBuilder::new().max_rect(slider));
         let v = rail.visuals_mut();
-        v.widgets.inactive.bg_fill = WELL;
-        v.widgets.hovered.bg_fill = BG;
-        v.widgets.active.bg_fill = BG;
-        v.widgets.inactive.fg_stroke = Stroke::new(2., TEXT);
-        v.widgets.hovered.fg_stroke = Stroke::new(2., GOLD);
-        v.widgets.active.fg_stroke = Stroke::new(2., GOLD);
+        v.widgets.inactive.bg_fill = colors.line;
+        v.widgets.hovered.bg_fill = colors.canvas;
+        v.widgets.active.bg_fill = colors.canvas;
+        v.widgets.inactive.fg_stroke = Stroke::new(2., colors.text);
+        v.widgets.hovered.fg_stroke = Stroke::new(2., colors.accent);
+        v.widgets.active.fg_stroke = Stroke::new(2., colors.accent);
         v.selection.bg_fill = tint;
         let mut fader = Slider::new(gain, 0.0..=2.)
             .show_value(false)
@@ -333,18 +342,16 @@ impl Studio {
             p.hline(
                 slider.left() - 4. ..=slider.left() + 3.,
                 slider.center().y,
-                Stroke::new(2., TEXT),
+                Stroke::new(2., colors.text),
             );
         } else {
             p.vline(
                 slider.center().x,
                 slider.top()..=slider.top() + 5.,
-                Stroke::new(2., TEXT),
+                Stroke::new(2., colors.text),
             );
         }
-        if selected {
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = RAIL;
-        }
+        ui.style_mut().override_font_id = Some(egui::FontId::monospace(12.));
         let numeric = ui
             .put(
                 value,

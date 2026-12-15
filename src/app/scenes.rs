@@ -142,19 +142,20 @@ impl Studio {
         }
     }
 
-    pub(super) fn scene_status(&self) -> Option<(&str, Color32)> {
+    pub(super) fn scene_status(&self, p: &Palette) -> Option<(&str, Color32)> {
         let (i, color) = if let Some((i, _)) = self.performance.pending {
-            (i, GOLD)
+            (i, p.warning)
         } else {
-            (self.performance.active?, TEAL)
+            (self.performance.active?, p.accent)
         };
         Some((&self.doc.scenes.slots[i].as_ref()?.name, color))
     }
 
     pub(super) fn scene_strip(&mut self, ui: &mut Ui) {
+        let p = palette(ui.visuals().dark_mode);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
-            ui.spacing_mut().interact_size.y = 30.;
+            ui.spacing_mut().interact_size.y = 28.;
             ui.label("Launch");
             let when = &mut self.doc.scenes.launch;
             let old = *when;
@@ -188,19 +189,21 @@ impl Studio {
                     Some(scene) => format!("{number}  {}", scene.name),
                     None => format!("+  {number}"),
                 };
+                let ink = if queued { p.warning } else { p.accent };
                 let button = if queued || active {
-                    Button::new(RichText::new(label).strong().color(BG)).fill(if queued {
-                        GOLD
+                    Button::new(RichText::new(label).strong().color(ink)).fill(if queued {
+                        ink.gamma_multiply(0.15)
                     } else {
-                        TEAL
+                        p.selection
                     })
                 } else if scene.is_some() {
                     Button::new(label)
                 } else {
-                    Button::new(RichText::new(label).color(MUTED)).fill(WELL)
+                    Button::new(RichText::new(label).color(p.muted))
+                        .stroke(egui::Stroke::new(1., p.subtle))
                 };
                 let r = ui
-                    .add_sized([width, 30.], button.truncate())
+                    .add_sized([width, 28.], button.truncate())
                     .on_hover_ui(|ui| {
                         if let Some(scene) = scene {
                             ui.strong(&scene.name);
@@ -216,6 +219,13 @@ impl Studio {
                             ui.label("Capture the current mix");
                         }
                     });
+                if queued || active {
+                    ui.painter().hline(
+                        r.rect.x_range(),
+                        r.rect.bottom() - 1.,
+                        egui::Stroke::new(2., ink),
+                    );
+                }
                 if r.hovered() || r.has_focus() {
                     self.hint = Some(if queued {
                         "Queued · Click again to cancel"
@@ -250,18 +260,27 @@ impl Studio {
             Clear,
         }
         let mut action = None;
-        modal(ctx, "scene-editor").show(ctx, |ui| {
+        modal(ctx, "scene-editor", |ui| {
+            let p = palette(ui.visuals().dark_mode);
             ui.set_width(420.);
             ui.heading(format!("Performance scene {}", slot + 1));
             if edit.clearing {
                 ui.label("Remove this snapshot? The current mixer settings will stay in place.");
                 footer(ui, |ui| {
-                    if ui.button("Remove scene").clicked() { action = Some(Action::Clear); }
-                    if ui.button("Back").clicked() { edit.clearing = false; }
+                    if ui.button("Remove scene").clicked() {
+                        action = Some(Action::Clear);
+                    }
+                    if ui.button("Back").clicked() {
+                        edit.clearing = false;
+                    }
                 });
                 return;
             }
-            let name = ui.add(TextEdit::singleline(&mut edit.name).hint_text("Scene name").desired_width(f32::INFINITY));
+            let name = ui.add(
+                TextEdit::singleline(&mut edit.name)
+                    .hint_text("Scene name")
+                    .desired_width(f32::INFINITY),
+            );
             if edit.focus {
                 if ui.is_sizing_pass() || ui.input(|i| i.pointer.any_click()) {
                     ctx.request_repaint();
@@ -273,17 +292,47 @@ impl Studio {
             let valid = Region::valid_name(edit.name.trim());
             let can_capture = valid && !self.score.tracks.is_empty();
             ui.label("Capture track levels, mute, solo and FX. Master level and automation stay independent.");
-            if self.score.tracks.is_empty() { ui.colored_label(GOLD, "Apply a score with tracks to capture a scene."); }
+            if self.score.tracks.is_empty() {
+                ui.colored_label(p.warning, "Apply a score with tracks to capture a scene.");
+            }
             footer(ui, |ui| {
-                if ui.add_enabled(can_capture, primary(if current.is_some() { "Replace mix" } else { "Capture" })).clicked()
-                    || (current.is_none() && can_capture && name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                if ui
+                    .add_enabled(
+                        can_capture,
+                        primary(
+                            p,
+                            if current.is_some() {
+                                "Replace mix"
+                            } else {
+                                "Capture"
+                            },
+                        ),
+                    )
+                    .clicked()
+                    || (current.is_none()
+                        && can_capture
+                        && name.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter)))
+                {
                     action = Some(Action::Capture);
                 }
                 if let Some(scene) = current {
-                    if ui.add_enabled(valid && edit.name.trim() != scene.name, Button::new("Rename")).clicked() { action = Some(Action::Rename); }
-                    if ui.button("Clear…").clicked() { edit.clearing = true; }
+                    if ui
+                        .add_enabled(
+                            valid && edit.name.trim() != scene.name,
+                            Button::new("Rename"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(Action::Rename);
+                    }
+                    if ui.button("Clear…").clicked() {
+                        edit.clearing = true;
+                    }
                 }
-                if ui.button("Cancel").clicked() { action = Some(Action::Close); }
+                if ui.button("Cancel").clicked() {
+                    action = Some(Action::Close);
+                }
             });
         });
         let Some(action) = action else { return };

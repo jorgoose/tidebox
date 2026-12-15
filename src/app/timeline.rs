@@ -36,11 +36,11 @@ fn pitch_label(pitch: f32) -> String {
 }
 impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
+        let p = palette(ui.visuals().dark_mode);
         let cycles = self.score.cycles as usize;
         let mut rewind = false;
-        ui.horizontal(|ui| {
-            let compact = ui.available_width() < 900.;
-            ui.heading("Arrangement");
+        let compact = ui.available_width() < 900.;
+        pane_header(ui, "Arrangement", |ui| {
             if !compact {
                 let unit = if cycles == 1 { "cycle" } else { "cycles" };
                 ui.weak(format!(
@@ -70,8 +70,8 @@ impl Studio {
                 }
             }
             let range = self.selection.as_ref().map_or_else(
-                || egui::RichText::new("Drag ruler to select").color(MUTED),
-                |r| egui::RichText::new(regions::cycle_label(r)).color(TEAL),
+                || egui::RichText::new("Drag ruler to select").color(p.muted),
+                |r| egui::RichText::new(regions::cycle_label(r)).color(p.accent),
             );
             ui.add_sized([128., 28.], egui::Label::new(range))
                 .on_hover_text("Drag the ruler to select cycles");
@@ -95,7 +95,7 @@ impl Studio {
                 self.expand_button(ui, Workspace::Arrangement)
             });
         });
-        ui.separator();
+
         if self.score.tracks.is_empty() {
             ui.weak("Play a valid score to see tracks");
             return;
@@ -181,14 +181,14 @@ impl Studio {
                     paint.rect_filled(
                         Rect::from_min_size(pos2(xx, body.top()), vec2(width, body.height())),
                         0.,
-                        PANEL,
+                        p.surface.gamma_multiply(0.4),
                     );
                 }
-                paint.vline(xx, body.y_range(), Stroke::new(1., LINE));
+                paint.vline(xx, body.y_range(), Stroke::new(1., p.line));
                 if width >= 32. {
                     for j in 1..4 {
                         let beat = xx + width * j as f32 / 4.;
-                        paint.vline(beat, body.y_range(), Stroke::new(1., RAIL));
+                        paint.vline(beat, body.y_range(), Stroke::new(1., p.subtle));
                     }
                 }
             }
@@ -214,13 +214,13 @@ impl Studio {
                     continue;
                 }
                 let label = Rect::from_min_size(pos2(labels.left(), top), vec2(GUTTER, REGION));
-                gutter.rect_filled(label, 0., WELL);
+                gutter.rect_filled(label, 0., p.surface);
                 gutter.text(
                     label.left_center() + vec2(8., 0.),
                     Align2::LEFT_CENTER,
                     "Regions",
                     FontId::proportional(13.),
-                    MUTED,
+                    p.muted,
                 );
                 let from = lane.partition_point(|&i| self.doc.regions[i].cycles.end as f32 <= left);
                 for &i in &lane[from..] {
@@ -237,7 +237,7 @@ impl Studio {
                     if !marker.is_positive() {
                         continue;
                     }
-                    let color = accent(i);
+                    let color = p.track(i);
                     let active = self.selection.as_ref() == Some(&region.cycles);
                     let mut cell = ui.new_child(
                         egui::UiBuilder::new()
@@ -290,7 +290,7 @@ impl Studio {
                 let tr = &self.score.tracks[i];
                 let top = y + self.automation.offsets[i];
                 let f = &self.doc.mix[&tr.name];
-                let tint = accent(i);
+                let tint = p.track(i);
                 let ink = if f.mute || solo && !f.solo {
                     tint.gamma_multiply(0.35)
                 } else {
@@ -347,7 +347,7 @@ impl Studio {
                         vec2((b - a - 3.).max(1.), 6.),
                     );
                     // Sub-beat ticks narrower than the corner diameter are straight.
-                    paint.rect_filled(bar, if bar.width() < 4. { 0. } else { 2. }, ink);
+                    paint.rect_filled(bar, if bar.width() < 4. { 0. } else { 1. }, ink);
                     if let Some(pitch) = e.pitch
                         && hover.is_some_and(|p| bar.expand(1.).contains(p))
                     {
@@ -369,21 +369,21 @@ impl Studio {
                     self.hint = Some("Click to add · Drag to move · Right-click to remove · Shift snaps to cycles");
                 }
             }
-            header.rect_filled(head, 0., RAIL);
+            header.rect_filled(head, 0., p.surface);
             let mut step = 1;
             while width * (step as f32) < 40. {
                 step *= 2;
             }
             for i in columns {
                 let xx = x + i as f32 * width;
-                header.vline(xx, head.y_range(), Stroke::new(1., LINE));
+                header.vline(xx, head.y_range(), Stroke::new(1., p.line));
                 if i % step == 0 {
                     header.text(
                         pos2(xx + 5., head.center().y),
                         Align2::LEFT_CENTER,
                         format!("{:02}", i + 1),
-                        FontId::monospace(13.),
-                        TEXT,
+                        FontId::monospace(12.),
+                        p.text,
                     );
                 }
                 if width >= 32. {
@@ -391,19 +391,19 @@ impl Studio {
                         header.vline(
                             xx + width * j as f32 / 4.,
                             head.bottom() - 5. ..=head.bottom(),
-                            Stroke::new(1., MUTED),
+                            Stroke::new(1., p.muted),
                         );
                     }
                 }
             }
             ui.painter()
-                .rect_filled(Rect::from_min_max(viewport.min, body.min), 0., RAIL);
+                .rect_filled(Rect::from_min_max(viewport.min, body.min), 0., p.surface);
             ui.painter().text(
                 viewport.min + vec2(8., 14.),
                 Align2::LEFT_CENTER,
                 "Track",
                 FontId::proportional(13.),
-                MUTED,
+                p.muted,
             );
             for i in first..last {
                 let tr = &self.score.tracks[i];
@@ -418,13 +418,16 @@ impl Studio {
                 } else {
                     ""
                 };
-                let tint = accent(i);
+                let tint = p.track(i);
                 let selected = self.selected_track.as_ref() == Some(&tr.name);
                 let mut label = Rect::from_min_size(pos2(labels.left(), top), vec2(GUTTER, LANE - 1.));
                 if !labels.intersects(label) {
                     continue;
                 }
-                gutter.rect_filled(label, 0., if selected { CONTROL } else { PANEL });
+                gutter.rect_filled(label, 0., p.surface);
+                if selected {
+                    gutter.rect_filled(label, 0., tint.gamma_multiply(0.10));
+                }
                 let expanded = self.automation.open(i);
                 let has_points = !f.gain_curve.is_empty() || !f.pan_curve.is_empty() || !f.fx.curves.is_empty();
                 let slot = Rect::from_center_size(label.right_center() - vec2(22., 0.), vec2(38., 22.));
@@ -432,8 +435,12 @@ impl Studio {
                 cell.shrink_clip_rect(labels);
                 cell.spacing_mut().interact_size.y = 22.;
                 cell.spacing_mut().button_padding = vec2(3., 1.);
-                let text = egui::RichText::new("Auto").size(12.).color(if expanded { BG } else if has_points { tint } else { MUTED });
-                let button = egui::Button::new(text).fill(if expanded { tint } else { WELL });
+                let text = egui::RichText::new("Auto").size(12.);
+                let button = if expanded {
+                    active_button(text, tint)
+                } else {
+                    egui::Button::new(text.color(if has_points { tint } else { p.muted }))
+                };
                 let response = cell.add_sized(slot.size(), button).on_hover_text("Show or hide track automation");
                 if response.hovered() || response.has_focus() {
                     self.hint = Some("Show or hide track automation");
@@ -443,26 +450,26 @@ impl Studio {
                 }
                 label.set_right(slot.left());
                 gutter.rect_filled(
-                    Rect::from_min_size(label.min, vec2(3., LANE - 1.)),
+                    Rect::from_min_size(label.min, vec2(2., LANE - 1.)),
                     0.,
                     tint,
                 );
                 let mut clip = label;
                 if !state.is_empty() {
-                    clip.set_right(label.right() - 28.);
+                    clip.set_right(label.right() - if state == "Off" { 22. } else { 16. });
                     gutter.text(
                         label.right_center() - vec2(4., 0.),
                         Align2::RIGHT_CENTER,
                         state,
                         FontId::proportional(12.),
-                        GOLD,
+                        if f.mute { p.danger } else if f.solo { p.warning } else { p.muted },
                     );
                 }
                 let mut job = egui::text::LayoutJob::simple(
-                    format!("{:02}  {}", i + 1, tr.name),
-                    FontId::proportional(14.),
-                    tint,
-                    clip.width() - 16.,
+                    format!("{:02} {}", i + 1, tr.name),
+                    FontId::proportional(13.),
+                    p.text,
+                    clip.width() - 10.,
                 );
                 job.wrap.max_rows = 1;
                 job.wrap.break_anywhere = true;
@@ -470,7 +477,7 @@ impl Studio {
                 gutter.galley(
                     label.left_center() + vec2(8., -text.size().y / 2.),
                     text,
-                    tint,
+                    p.text,
                 );
                 if ui
                     .interact(label.intersect(labels), canvas.id.with(i), Sense::click())
@@ -500,15 +507,15 @@ impl Studio {
                 overlay.rect_filled(
                     band,
                     0.,
-                    TEAL.gamma_multiply(if self.loop_enabled { 0.15 } else { 0.08 }),
+                    p.accent.gamma_multiply(if self.loop_enabled { 0.15 } else { 0.08 }),
                 );
                 overlay.rect_stroke(
                     band,
                     0.,
                     if self.loop_enabled {
-                        Stroke::new(2., TEAL)
+                        Stroke::new(2., p.accent)
                     } else {
-                        Stroke::new(1., MUTED)
+                        Stroke::new(1., p.muted)
                     },
                     egui::StrokeKind::Inside,
                 );
@@ -520,7 +527,7 @@ impl Studio {
             overlay.vline(
                 cursor,
                 head.top() + 3. ..=body.bottom(),
-                Stroke::new(2., GOLD),
+                Stroke::new(2., p.warning),
             );
             ui.painter().add(egui::Shape::convex_polygon(
                 vec![
@@ -528,7 +535,7 @@ impl Studio {
                     pos2(cursor + 6., head.top()),
                     pos2(cursor, head.top() + 8.),
                 ],
-                GOLD,
+                p.warning,
                 Stroke::NONE,
             ));
         });

@@ -25,6 +25,7 @@ enum Action {
 
 impl Studio {
     pub(in crate::app) fn search_strip(&mut self, ui: &mut Ui) {
+        let p = palette(ui.visuals().dark_mode);
         let Some(mut search) = self.editor_state.search.take() else {
             return;
         };
@@ -61,58 +62,72 @@ impl Studio {
                     *action = Action::ReplaceAll;
                 }
             };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.;
-            ui.add(
-                egui::TextEdit::singleline(&mut search.query)
-                    .id(query_id())
-                    .hint_text("Find")
-                    .desired_width(if narrow { 150. } else { 108. }),
-            );
-            let count = if search.query.is_empty() {
-                0
-            } else {
-                self.doc.source.matches(&search.query).count()
-            };
-            has_matches = count != 0;
-            let total = match count {
-                0 if search.query.is_empty() => String::new(),
-                0 => "No matches".into(),
-                1 => "1 match".into(),
-                n => format!("{n} matches"),
-            };
-            ui.add_sized(
-                [96., 28.],
-                egui::Label::new(egui::RichText::new(total).color(MUTED)).truncate(),
-            );
-            if ui
-                .add_enabled(has_matches, egui::Button::new("Prev"))
-                .on_hover_text("Previous match (Shift+F3 / Shift+Enter)")
-                .clicked()
-            {
-                action = Action::Jump(false);
-            }
-            if ui
-                .add_enabled(has_matches, egui::Button::new("Next"))
-                .on_hover_text("Next match (F3 / Enter)")
-                .clicked()
-            {
-                action = Action::Jump(true);
-            }
-            if search.replace && !narrow {
-                replace_row(ui, &mut search, has_matches, &mut action);
-            }
-            if ui
-                .button("Close")
-                .on_hover_text("Close find (Esc)")
-                .clicked()
-            {
-                action = Action::Close;
-            }
-        });
-        if narrow && search.replace {
-            ui.horizontal(|ui| replace_row(ui, &mut search, has_matches, &mut action));
-        }
+        let strip = egui::Frame::NONE
+            .fill(p.surface)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::new(1., p.line);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    ui.add(
+                        egui::TextEdit::singleline(&mut search.query)
+                            .id(query_id())
+                            .hint_text("Find")
+                            .desired_width(if narrow { 150. } else { 108. }),
+                    );
+                    let count = if search.query.is_empty() {
+                        0
+                    } else {
+                        self.doc.source.matches(&search.query).count()
+                    };
+                    has_matches = count != 0;
+                    let total = match count {
+                        0 if search.query.is_empty() => String::new(),
+                        0 => "No matches".into(),
+                        1 => "1 match".into(),
+                        n => format!("{n} matches"),
+                    };
+                    ui.add_sized(
+                        [96., 28.],
+                        egui::Label::new(egui::RichText::new(total).color(p.muted)).truncate(),
+                    );
+                    if ui
+                        .add_enabled(has_matches, egui::Button::new("Prev"))
+                        .on_hover_text("Previous match (Shift+F3 / Shift+Enter)")
+                        .clicked()
+                    {
+                        action = Action::Jump(false);
+                    }
+                    if ui
+                        .add_enabled(has_matches, egui::Button::new("Next"))
+                        .on_hover_text("Next match (F3 / Enter)")
+                        .clicked()
+                    {
+                        action = Action::Jump(true);
+                    }
+                    if search.replace && !narrow {
+                        replace_row(ui, &mut search, has_matches, &mut action);
+                    }
+                    if ui
+                        .button("Close")
+                        .on_hover_text("Close find (Esc)")
+                        .clicked()
+                    {
+                        action = Action::Close;
+                    }
+                });
+                if narrow && search.replace {
+                    ui.horizontal(|ui| replace_row(ui, &mut search, has_matches, &mut action));
+                }
+            })
+            .response
+            .rect;
+        ui.painter().hline(
+            strip.x_range(),
+            strip.bottom() - 0.5,
+            egui::Stroke::new(1., p.line),
+        );
         match action {
             Action::None => {}
             Action::Close => {

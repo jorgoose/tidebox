@@ -209,7 +209,8 @@ impl Studio {
         let mut root = None;
         let mut action = None;
         let playing = self.audio.as_ref().is_some_and(Audio::previewing);
-        modal(ctx, "samples").show(ctx, |ui| {
+        modal(ctx, "samples", |ui| {
+            let p = palette(ui.visuals().dark_mode);
             ui.set_width(708.);
             let height = (ctx.content_rect().height() - 374.).clamp(120., 390.);
             ui.heading("Sample banks");
@@ -225,8 +226,12 @@ impl Studio {
                 format!("Needed: {needed}")
             };
             ui.add(
-                egui::Label::new(egui::RichText::new(text).color(if failed { RED } else { MUTED }))
-                    .truncate(),
+                egui::Label::new(egui::RichText::new(text).color(if failed {
+                    p.danger
+                } else {
+                    p.muted
+                }))
+                .truncate(),
             )
             .on_hover_text(needed);
             let path = self
@@ -275,9 +280,9 @@ impl Studio {
                                     let bank = &b.banks[i];
                                     ui.horizontal(|ui| {
                                         let (badge, color) = if bank.origin == Origin::Local {
-                                            ("Local", TEAL)
+                                            ("Local", p.success)
                                         } else {
-                                            ("Cache", GOLD)
+                                            ("Cache", p.warning)
                                         };
                                         ui.add_sized(
                                             [44., 26.],
@@ -334,8 +339,10 @@ impl Studio {
                         )
                         .on_hover_text(&bank.name);
                         if let Some(e) = &bank.problem {
-                            ui.add(egui::Label::new(egui::RichText::new(e).color(RED)).truncate())
-                                .on_hover_text(e);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(e).color(p.danger)).truncate(),
+                            )
+                            .on_hover_text(e);
                         }
                         egui::ScrollArea::vertical()
                             .id_salt(("entries", b.selected))
@@ -355,14 +362,14 @@ impl Studio {
                                             row.unavailable.as_ref().or(bank.problem.as_ref());
                                         let label = if let Some(e) = reason {
                                             egui::RichText::new(format!("{}  ·  {e}", row.filename))
-                                                .color(RED)
+                                                .color(p.danger)
                                         } else {
                                             egui::RichText::new(&row.filename)
                                         };
                                         cell(ui, 244., label).on_hover_ui(|ui| {
                                             ui.label(&row.filename);
                                             if let Some(e) = reason {
-                                                ui.colored_label(RED, e);
+                                                ui.colored_label(p.danger, e);
                                             }
                                         });
                                         ui.add_enabled_ui(reason.is_none(), |ui| {
@@ -405,7 +412,11 @@ impl Studio {
                 cell(
                     ui,
                     570.,
-                    egui::RichText::new(&line).color(if b.error.is_some() { RED } else { TEAL }),
+                    egui::RichText::new(&line).color(if b.error.is_some() {
+                        p.danger
+                    } else {
+                        p.success
+                    }),
                 )
                 .on_hover_text(&line);
                 if playing || b.loading {
@@ -424,7 +435,7 @@ impl Studio {
                 ui.weak("Check sample rights before use or distribution.");
             });
             footer(ui, |ui| {
-                close = ui.add(primary("Close")).clicked();
+                close = ui.add(primary(p, "Close")).clicked();
                 let enabled = matches!(&b.needed,Some(Ok(s)) if !s.is_empty()) && !b.fetching;
                 fetch = ui
                     .add_enabled(

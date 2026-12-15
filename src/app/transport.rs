@@ -40,44 +40,50 @@ impl Studio {
         }
     }
     pub(super) fn top(&mut self, ui: &mut Ui) {
-        let bounds = ui.max_rect().shrink2(vec2(12., 0.));
-        let y = bounds.center().y;
-        // Center the transport as a unit, reserving room for both edge groups.
-        let start = bounds.center().x - 247.;
-        let project = start - bounds.left() - 16.;
-        let slot = |x, w, h| Rect::from_center_size(pos2(x + w / 2., y), vec2(w, h));
+        let colors = palette(ui.visuals().dark_mode);
+        let bounds = ui.max_rect().shrink2(vec2(8., 0.));
         let left = bounds.left();
+        let y = bounds.center().y;
+        let compact = bounds.width() < 800.;
+        let start = if compact {
+            left + 224.
+        } else {
+            (bounds.center().x - 194.)
+                .max(left + 364.)
+                .min(bounds.right() - 564.)
+        };
+        let slot = |x, w, h| Rect::from_center_size(pos2(x + w / 2., y), vec2(w, h));
         let p = ui.painter().clone();
-        for (i, h) in [9., 17., 12.].into_iter().enumerate() {
+        p.hline(
+            ui.max_rect().x_range(),
+            bounds.bottom() - 0.5,
+            Stroke::new(1., colors.line),
+        );
+        for (i, h) in [7., 14., 10.].into_iter().enumerate() {
             p.rect_filled(
-                Rect::from_center_size(pos2(left + 3. + i as f32 * 6., y - 13.), vec2(4., h)),
-                2.,
-                TEAL,
+                Rect::from_center_size(pos2(left + 2. + i as f32 * 5., y), vec2(3., h)),
+                1.,
+                colors.accent,
             );
         }
-        let name = format!("{}{}", if self.dirty { "* " } else { "" }, self.name());
-        ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_size(
-                    pos2(left + 26., y - 24.),
-                    vec2(project - 26., 22.),
-                ))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        )
-        .add(Label::new(RichText::new(&name).strong()).truncate())
-        .on_hover_ui(|ui| {
-            if let Some(path) = &self.path {
-                ui.label(path.display().to_string());
-            } else {
-                ui.label(&name);
-            }
-        });
-        let mut menus = ui.new_child(
-            egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(left, y), vec2(project, 28.))),
-        );
+        let mut menus = ui.new_child(egui::UiBuilder::new().max_rect(slot(left + 20., 204., 24.)));
         menus.spacing_mut().item_spacing.x = 4.;
-        menus.spacing_mut().interact_size.y = 26.;
         self.menus(&mut menus);
+        if !compact {
+            let title = slot(left + 232., start - left - 252., 28.);
+            let label = column_label(ui, title, RichText::new(self.name()).color(colors.muted));
+            if self.dirty {
+                p.circle_filled(pos2(label.rect.right() + 8., y), 3., colors.accent);
+            }
+            label.on_hover_ui(|ui| {
+                if let Some(path) = &self.path {
+                    ui.label(path.display().to_string());
+                } else {
+                    ui.label("Untitled");
+                }
+            });
+        }
+
         let play = if self.retry {
             "Retry"
         } else if self.running {
@@ -87,13 +93,13 @@ impl Studio {
         };
         let r = transport_button(
             ui,
-            slot(start, 84., 42.),
-            RichText::new(play).strong().color(BG),
-            Some(TEAL),
+            slot(start, 70., 28.),
+            RichText::new(play).strong().color(colors.accent),
+            Some(colors.accent.gamma_multiply(0.15)),
             |p, c| {
                 p.add(Shape::convex_polygon(
                     vec![c + vec2(-4., -6.), c + vec2(5., 0.), c + vec2(-4., 6.)],
-                    BG,
+                    colors.accent,
                     Stroke::NONE,
                 ));
             },
@@ -104,25 +110,24 @@ impl Studio {
         }
         let stop = transport_button(
             ui,
-            slot(start + 90., 76., 42.),
+            slot(start + 74., 62., 28.),
             RichText::new("Stop"),
             None,
             |p, c| {
-                p.rect_filled(Rect::from_center_size(c, vec2(10., 10.)), 1., TEXT);
+                p.rect_filled(Rect::from_center_size(c, vec2(10., 10.)), 1., colors.text);
             },
         );
         self.hint(&stop, "Ctrl+.  Stop playback, preview and recording");
         if stop.clicked() {
             self.stop();
         }
-        self.record_button(ui, slot(start + 172., 108., 42.));
-        let clock = slot(start + 296., 198., 48.);
-        p.rect_filled(clock, 4., WELL);
+        self.record_button(ui, slot(start + 140., 104., 36.));
+        let clock = slot(start + 252., 136., 36.);
         let position = self.playhead();
         for (x, title, value) in [
-            (clock.left() + 46., "BPM", format!("{:.1}", self.score.bpm)),
+            (clock.left() + 34., "BPM", format!("{:.1}", self.score.bpm)),
             (
-                clock.right() - 54.,
+                clock.right() - 34.,
                 "Cycle · beat",
                 format!(
                     "{:04}.{}",
@@ -132,53 +137,62 @@ impl Studio {
             ),
         ] {
             p.text(
-                pos2(x, y - 12.),
+                pos2(x, y - 9.),
                 Align2::CENTER_CENTER,
                 title,
-                FontId::proportional(12.),
-                MUTED,
+                FontId::proportional(11.),
+                colors.muted,
             );
             p.text(
                 pos2(x, y + 7.),
                 Align2::CENTER_CENTER,
                 value,
-                FontId::monospace(20.),
-                if self.running { TEAL } else { TEXT },
+                FontId::monospace(14.),
+                if self.running {
+                    colors.success
+                } else {
+                    colors.text
+                },
             );
         }
         p.vline(
-            clock.left() + 91.,
+            clock.center().x,
             y - 15. ..=y + 15.,
-            Stroke::new(1., LINE),
+            Stroke::new(1., colors.line),
         );
         if self.running {
-            let x = clock.right() - 94.;
+            let x = clock.center().x;
             p.hline(
-                x..=x + 80. * position.fract(),
-                y + 20.,
-                Stroke::new(2., TEAL),
+                x..=x + 66. * position.fract(),
+                clock.bottom() - 1.,
+                Stroke::new(2., colors.success),
             );
         }
         if !self.submitted.is_empty() {
             p.vline(
-                clock.right() - 5.,
+                clock.right() - 2.,
                 y - 16. ..=y + 16.,
-                Stroke::new(3., GOLD),
+                Stroke::new(3., colors.warning),
             );
         }
+        let (width, group) = if compact { (76., 156.) } else { (80., 168.) };
         let samples = ui.put(
-            slot(bounds.right() - 192., 92., 42.),
+            slot(bounds.right() - group, width, 28.),
             Button::new("Samples"),
         );
         self.hint(&samples, "Browse, audition and insert samples");
         if samples.clicked() {
             self.refresh_browser();
         }
-        let export = slot(bounds.right() - 92., 92., 42.);
+        let export = slot(bounds.right() - width, width, 28.);
         if let Some(percent) = self.progress {
             ui.put(
                 export,
-                Label::new(RichText::new(format!("Export {percent}%")).color(GOLD)),
+                Label::new(
+                    RichText::new(format!("Export {percent}%"))
+                        .size(12.)
+                        .color(colors.warning),
+                ),
             );
         } else if self.preview_pending {
             ui.add_enabled_ui(false, |ui| ui.put(export, Button::new("Reading…")));
@@ -194,6 +208,7 @@ impl Studio {
         }
     }
     fn record_button(&mut self, ui: &mut Ui, rect: Rect) {
+        let colors = palette(ui.visuals().dark_mode);
         let state = self.recording();
         let label = match state {
             RecordingState::Idle => "Record".into(),
@@ -209,13 +224,28 @@ impl Studio {
             child.disable();
         }
         let active = state != RecordingState::Idle;
+        child.spacing_mut().button_padding.y = 1.;
         let r = transport_button(
             &mut child,
             rect,
-            RichText::new(label).color(if active { BG } else { TEXT }),
-            active.then_some(RED),
+            RichText::new(label)
+                .size(if active { 12. } else { 13. })
+                .color(if active {
+                    colors.on_accent
+                } else {
+                    colors.text
+                }),
+            active.then_some(colors.danger),
             |p, c| {
-                p.circle_filled(c, 5., if active { BG } else { RED });
+                p.circle_filled(
+                    c,
+                    5.,
+                    if active {
+                        colors.on_accent
+                    } else {
+                        colors.danger
+                    },
+                );
             },
         )
         .on_hover_ui(|ui| {
@@ -254,25 +284,42 @@ impl Studio {
         }
     }
     pub(super) fn feedback(&mut self, ui: &mut Ui) {
+        let colors = palette(ui.visuals().dark_mode);
+        ui.style_mut().override_font_id = Some(FontId::proportional(12.));
         ui.spacing_mut().interact_size.y = 24.;
         ui.spacing_mut().button_padding.y = 2.;
         if self.meters[0].over() {
-            ui.colored_label(RED, "OVER");
+            ui.colored_label(colors.danger, "OVER");
         }
         let status = self.revision_status();
         ui.colored_label(
             if self.requested.is_some() || (self.running && self.live_draft != Some(self.draft)) {
-                GOLD
+                colors.warning
             } else if self.running {
-                TEAL
+                colors.success
             } else {
-                TEXT
+                colors.text
             },
             status,
         );
         ui.separator();
+        if self.workspace.editor() {
+            let (row, col) = self.editor_state.position();
+            ui.weak(format!("Ln {row}, Col {col}"));
+            ui.separator();
+            ui.weak("Rhai");
+            ui.separator();
+            if self
+                .requested
+                .or(self.live_draft)
+                .is_some_and(|r| r != self.draft)
+            {
+                ui.colored_label(colors.warning, "Ctrl+Enter to apply");
+                ui.separator();
+            }
+        }
         if !self.performance.visible
-            && let Some((name, color)) = self.scene_status()
+            && let Some((name, color)) = self.scene_status(colors)
         {
             let status = if self.performance.pending.is_some() {
                 "Queued"
@@ -288,28 +335,32 @@ impl Studio {
         }
         let mut notices = Vec::new();
         if let Some(e) = &self.error {
-            notices.push((Notice::Audio, RED, e.clone()));
+            notices.push((Notice::Audio, colors.danger, e.clone()));
         }
         if let Some(Err(e)) = &self.take_status {
-            notices.push((Notice::Take, RED, format!("Take: {e}")));
+            notices.push((Notice::Take, colors.danger, format!("Take: {e}")));
         }
         if let Some(e) = &self.recovery_error {
-            notices.push((Notice::Recovery, RED, format!("Recovery unavailable: {e}")));
+            notices.push((
+                Notice::Recovery,
+                colors.danger,
+                format!("Recovery unavailable: {e}"),
+            ));
         }
         if let Some(Err(e)) = &self.export_status {
-            notices.push((Notice::Export, RED, format!("Export: {e}")));
+            notices.push((Notice::Export, colors.danger, format!("Export: {e}")));
         }
         if self.warn_xrun {
             notices.push((
                 Notice::Xrun,
-                GOLD,
+                colors.warning,
                 format!("Audio dropouts: {} · check system load", self.xruns),
             ));
         }
         if let Some(Ok(path)) = &self.take_status {
             notices.push((
                 Notice::Take,
-                TEAL,
+                colors.success,
                 path.as_ref().map_or_else(
                     || "Disarmed · no audio captured".into(),
                     |p| format!("Saved take: {}", p.display()),
@@ -319,7 +370,7 @@ impl Studio {
         if let Some(Ok(path)) = &self.export_status {
             notices.push((
                 Notice::Export,
-                TEAL,
+                colors.success,
                 format!("Exported: {}", path.display()),
             ));
         }
@@ -338,7 +389,9 @@ impl Studio {
         }
         let show_error = !self.workspace.editor()
             && self.diagnostic.is_some()
-            && notices.first().is_none_or(|(_, color, _)| *color != RED);
+            && notices
+                .first()
+                .is_none_or(|(_, color, _)| *color != colors.danger);
         if !show_error
             && let Some((kind, _, _)) = notices.first()
             && ui.button("Dismiss").clicked()
@@ -350,7 +403,7 @@ impl Studio {
                 let d = self.diagnostic.as_ref().unwrap();
                 if ui
                     .add(
-                        Label::new(RichText::new(&d.message).color(RED))
+                        Label::new(RichText::new(&d.message).color(colors.danger))
                             .truncate()
                             .sense(egui::Sense::click()),
                     )
@@ -373,8 +426,10 @@ impl Studio {
                     "Ctrl+Enter  Play / Apply     Ctrl+.  Stop     Ctrl+S  Save"
                 };
                 ui.add(
-                    Label::new(RichText::new(self.hint.unwrap_or(default)).color(MUTED)).truncate(),
-                );
+                    Label::new(RichText::new(self.hint.unwrap_or(default)).color(colors.muted))
+                        .truncate(),
+                )
+                .on_hover_text(self.hint.unwrap_or(default));
             }
         });
         match dismiss {

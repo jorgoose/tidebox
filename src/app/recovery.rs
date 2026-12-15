@@ -234,10 +234,12 @@ impl Studio {
         let mut recover = false;
         let mut discard = false;
         let mut later = false;
-        modal(ctx,"recover").show(ctx, |ui| {
+        modal(ctx, "recover", |ui| {
+            let p = palette(ui.visuals().dark_mode);
             ui.set_width(470.);
             ui.heading("Recover unsaved work?");
-            ui.add(egui::Label::new(&c.origin).truncate()).on_hover_text(&c.origin);
+            ui.add(egui::Label::new(&c.origin).truncate())
+                .on_hover_text(&c.origin);
             let age = c.modified.elapsed().unwrap_or_default().as_secs();
             ui.weak(format!(
                 "Last snapshot: {} h {} min {} s ago",
@@ -246,16 +248,23 @@ impl Studio {
                 age % 60
             ));
             if let Err(e) = &c.doc {
-                egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{
-                    ui.colored_label(RED,format!("{}: {e}", c.session.dir.join("draft.tide").display()));
-                });
+                egui::ScrollArea::vertical()
+                    .max_height(140.)
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            p.danger,
+                            format!("{}: {e}", c.session.dir.join("draft.tide").display()),
+                        );
+                    });
             } else {
                 ui.label("Recover opens a stopped, untitled copy. Discard deletes only this backup. Later keeps it for the next launch.");
             }
-            footer(ui,|ui| {
+            footer(ui, |ui| {
                 if c.doc.is_ok() {
-                    recover = ui.add(primary("Recover")).clicked();
-                    discard = ui.button(egui::RichText::new("Discard").color(RED)).clicked();
+                    recover = ui.add(primary(p, "Recover")).clicked();
+                    discard = ui
+                        .button(egui::RichText::new("Discard").color(p.danger))
+                        .clicked();
                 }
                 later = ui.button("Later").clicked();
             });

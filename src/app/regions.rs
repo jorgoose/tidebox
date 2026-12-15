@@ -61,7 +61,8 @@ impl Studio {
         let regions = &self.doc.regions;
         let editing = editor.editing;
         let original = editing.map(|i| &regions[i]);
-        modal(ctx, "regions").show(ctx, |ui| {
+        modal(ctx, "regions", |ui| {
+            let p = palette(ui.visuals().dark_mode);
             ui.set_width(480.);
             ui.heading(if original.is_some() {
                 "Edit region"
@@ -77,7 +78,7 @@ impl Studio {
                     );
                 }
             } else if let Some(range) = &self.selection {
-                ui.colored_label(TEAL, format!("Selection · {}", cycle_label(range)));
+                ui.colored_label(p.accent, format!("Selection · {}", cycle_label(range)));
             } else {
                 ui.weak("Drag the arrangement ruler to select cycles for a new region.");
             }
@@ -109,13 +110,13 @@ impl Studio {
                     } else {
                         "Add region"
                     };
-                    let submit = ui.add_enabled(valid, primary(label));
+                    let submit = ui.add_enabled(valid, primary(p, label));
                     save = submit.clicked()
                         || valid && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if duplicate {
-                        ui.colored_label(RED, "That name is already in use.");
+                        ui.colored_label(p.danger, "That name is already in use.");
                     } else if !name.is_empty() && !valid {
-                        ui.colored_label(RED, "Use a single line of text.");
+                        ui.colored_label(p.danger, "Use a single line of text.");
                     }
                 });
             }
@@ -128,7 +129,7 @@ impl Studio {
                         for (i, region) in regions.iter().enumerate() {
                             let available = self.region_available(region);
                             ui.horizontal(|ui| {
-                                let name = egui::RichText::new(&region.name).color(accent(i));
+                                let name = egui::RichText::new(&region.name).color(p.track(i));
                                 let response = ui
                                     .add_enabled_ui(available, |ui| {
                                         ui.add_sized(
@@ -157,7 +158,7 @@ impl Studio {
                             });
                             if !available {
                                 ui.colored_label(
-                                    GOLD,
+                                    p.warning,
                                     "Outside this arrangement · Edit to use a new selection.",
                                 );
                             }
@@ -170,7 +171,7 @@ impl Studio {
                     .clicked();
                 if editing.is_some() {
                     remove = ui
-                        .button(egui::RichText::new("Remove region").color(RED))
+                        .button(egui::RichText::new("Remove region").color(p.danger))
                         .clicked();
                 }
             });
