@@ -1,4 +1,7 @@
-use crate::engine::{PreviewVoice, Renderer, Stereo};
+use crate::{
+    engine::{Controls, Mix, PreviewVoice, Renderer, Stereo},
+    project::{Quantize, Scene},
+};
 use cpal::{
     FromSample, SampleFormat, SizedSample,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -48,6 +51,22 @@ impl Profile {
         );
     }
 }
+// Low bit selects the audible bank. The callback commits an armed launch
+// and acknowledges it in the same atomic operation, even across Apply.
+const BANK: u64 = 1;
+const NOW: u64 = 2;
+const BEAT: u64 = 4;
+const CYCLE: u64 = 6;
+
+#[derive(Clone, Copy)]
+pub struct SceneLaunch(usize);
+
+impl SceneLaunch {
+    pub fn stage(self, controls: &Controls, scene: &Scene, mix: &Mix, master: f32) {
+        controls.publish_mix(mix, master, Some((scene, self.0)));
+    }
+}
+
 #[derive(Default)]
 struct Clock {
     profile: Profile,
@@ -60,6 +79,7 @@ struct Clock {
     // Zero means no seek; cycle numbers here are one-based.
     seek: AtomicU64,
     region: AtomicU64,
+    scene: AtomicU64,
     preview: AtomicU64,
 }
 #[doc(hidden)]
@@ -186,7 +206,24 @@ impl Callback {
         let Some(active) = &mut self.current else {
             return [0.; 2];
         };
-        let mut pair = active.renderer.render();
+        let state = self.clock.scene.load(Acquire);
+        let mut bank = state & BANK;
+        let due = match state & !BANK {
+            NOW => true,
+            BEAT => active.renderer.beat_boundary(),
+            CYCLE => active.renderer.boundary(),
+            _ => false,
+        };
+        if due
+            && self
+                .clock
+                .scene
+                .compare_exchange(state, bank ^ BANK, AcqRel, Acquire)
+                .is_ok()
+        {
+            bank ^= BANK;
+        }
+        let mut pair = active.renderer.render_bank(bank as usize);
         if active.renderer.boundary() {
             self.ordinal = if active.renderer.looping() {
                 active.renderer.cycle as u64
@@ -195,7 +232,7 @@ impl Callback {
             };
         }
         if let Some(old) = &mut self.tail {
-            let prev = old.renderer.render();
+            let prev = old.renderer.render_bank(bank as usize);
             let blend = self.left as f32 / self.fade as f32;
             for i in 0..2 {
                 pair[i] += (prev[i] - pair[i]) * blend
@@ -405,6 +442,39 @@ impl Audio {
             self.outstanding += 1
         }
     }
+    /// Stage against every live/submitted score before arming the audio clock.
+    /// Cancel or reconcile the prior request before reusing its bank.
+    pub fn queue_scene<'a>(
+        &self,
+        when: Quantize,
+        scene: &Scene,
+        mix: &Mix,
+        master: f32,
+        controls: impl Iterator<Item = &'a Controls>,
+    ) -> SceneLaunch {
+        let bank = self.clock.scene.fetch_and(BANK, AcqRel) & BANK;
+        let launch = SceneLaunch((bank ^ BANK) as usize);
+        for control in controls {
+            launch.stage(control, scene, mix, master);
+        }
+        let timing = match when {
+            Quantize::Now => NOW,
+            Quantize::Beat => BEAT,
+            Quantize::Cycle => CYCLE,
+        };
+        self.clock.scene.store(bank | timing, Release);
+        launch
+    }
+
+    pub fn scene_pending(&self) -> bool {
+        self.clock.scene.load(Acquire) > BANK
+    }
+
+    /// False if the callback had already committed the switch.
+    pub fn cancel_scene(&self) -> bool {
+        self.clock.scene.fetch_and(BANK, AcqRel) > BANK
+    }
+
     pub fn set_loop(&self, range: Option<std::ops::Range<usize>>) {
         let packed = range
             .filter(|r| !r.is_empty() && u32::try_from(r.end).is_ok())
@@ -431,6 +501,7 @@ impl Audio {
         self.clock.preview.load(Acquire) != 0
     }
     pub fn stop(&mut self) {
+        self.cancel_scene();
         self.end_recording();
         self.stop_preview();
         self.request(0);
@@ -605,6 +676,116 @@ mod tests {
         cb.fill(&mut buf, 1);
         assert_eq!(a.position(), 512);
     }
+    #[test]
+    fn scene_fx_fade_in_respect_automation_and_fade_back_out() {
+        use crate::{
+            effects::{Effect, Param},
+            engine::Point,
+        };
+        let source = r#"setcpm(60);length(2);track("A",note("a4").s("square").gain(0.1));"#;
+        let score = Arc::new(compile(source).unwrap());
+        let mut mix = Mix::new();
+        let f = mix.entry("A".into()).or_default();
+        f.fx.curves
+            .insert(Param::Makeup, vec![Point { beat: 0, value: 6. }]);
+        let dry = Scene::capture("Dry".into(), &score.tracks, &mix);
+        let mut wet = dry.clone();
+        let fx = &mut wet.tracks.get_mut("A").unwrap().fx;
+        fx.enabled.insert(Effect::Compressor);
+        fx.values.insert(Param::Ratio, 1.);
+        fx.values.insert(Param::Makeup, 12.);
+        let render = || {
+            Renderer::new(
+                prepare(score.clone(), None, false).unwrap(),
+                8000,
+                &mix,
+                0.8,
+            )
+        };
+        let mut reference = render();
+        let live = Box::new(render());
+        let controls = live.controls.clone();
+        let (mut audio, mut cb) = Audio::pair(8000);
+        audio.request(1);
+        audio.submit(1, live);
+        for (scene, from, to) in [
+            (&dry, 1., 1.),
+            (&wet, 1., 10f32.powf(0.3)),
+            (&dry, 10f32.powf(0.3), 1.),
+        ] {
+            audio.queue_scene(
+                Quantize::Now,
+                scene,
+                &mix,
+                0.8,
+                std::iter::once(controls.as_ref()),
+            );
+            let mut buf = [0f32; 256];
+            cb.fill(&mut buf, 2);
+            for (i, sample) in buf.chunks_exact(2).enumerate() {
+                let gain = from + (to - from) * ((i + 1) as f32 / 40.).min(1.);
+                assert!((sample[0] - reference.render()[0] * gain).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn scenes_switch_at_exact_boundaries_and_ramp_without_retriggering() {
+        let source = r#"setcpm(34.25);length(3);track("A",note("a4").s("square").gain(0.1));"#;
+        let score = Arc::new(compile(source).unwrap());
+        let build = || {
+            Box::new(Renderer::new(
+                prepare(score.clone(), None, false).unwrap(),
+                8000,
+                &Mix::new(),
+                0.8,
+            ))
+        };
+        let mut mix = Mix::new();
+        mix.entry("A".into()).or_default().mute = true;
+        let scene = Scene::capture("Mute".into(), &score.tracks, &mix);
+        for (when, boundary) in [
+            (Quantize::Now, 127),
+            (Quantize::Beat, 3504),
+            (Quantize::Cycle, 14015),
+        ] {
+            let (mut a, mut cb) = Audio::pair(8000);
+            let live = build();
+            let controls = live.controls.clone();
+            let mut dry = build();
+            a.request(1);
+            a.submit(1, live);
+            let mut buf = vec![0f32; boundary + 128];
+            cb.fill(&mut buf[..127], 1);
+            a.queue_scene(
+                when,
+                &scene,
+                &Mix::new(),
+                0.8,
+                std::iter::once(controls.as_ref()),
+            );
+            for chunk in buf[127..boundary].chunks_mut(113) {
+                cb.fill(chunk, 1);
+            }
+            assert!(a.scene_pending());
+            cb.fill(&mut buf[boundary..], 1);
+            assert!(!a.scene_pending());
+            assert_eq!(a.position(), buf.len() as u64);
+            let mut transition = false;
+            for (i, sample) in buf.iter().enumerate() {
+                let pair = dry.render();
+                let reference = (pair[0] + pair[1]) * 0.5;
+                let gain = 1. - ((i + 1).saturating_sub(boundary) as f32 / 40.).min(1.);
+                assert!(
+                    (sample - reference * gain).abs() < 1e-6,
+                    "{when:?} frame {i}"
+                );
+                transition |= gain > 0. && gain < 1. && sample.abs() > 1e-4;
+            }
+            assert!(transition);
+        }
+    }
+
     #[test]
     fn region_wrap_seek_and_apply() {
         let src = r#"setcpm(60);length(12);track("Held",note("c3").slow(3).gain(0.02));"#;

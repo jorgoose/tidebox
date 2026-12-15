@@ -72,7 +72,7 @@ pub(crate) fn curve_values(
 
 #[derive(Default)]
 struct Level {
-    target: AtomicU32,
+    target: [AtomicU32; 2],
     peak: AtomicU32,
     // Published once by the control thread. Each beat's gain and pan travel
     // together; the audio thread never takes ownership of editable vectors.
@@ -114,20 +114,40 @@ pub struct Controls {
 }
 impl Controls {
     pub fn update(&self, mix: &Mix, master: f32) {
-        let solo = self
-            .score
-            .tracks
-            .iter()
-            .any(|tr| mix.get(&tr.name).is_some_and(|f| f.solo));
+        self.publish_mix(mix, master, None);
+    }
+
+    // Stage all tracks in the inactive bank. A single bank flip at the
+    // transport boundary changes every gain and FX target together.
+    pub(crate) fn publish_mix(
+        &self,
+        mix: &Mix,
+        master: f32,
+        scene: Option<(&crate::project::Scene, usize)>,
+    ) {
         let default = Fader::default();
+        let settings = |name: &str| {
+            scene
+                .and_then(|(s, _)| s.tracks.get(name))
+                .or_else(|| mix.get(name))
+                .unwrap_or(&default)
+        };
+        let solo = self.score.tracks.iter().any(|tr| settings(&tr.name).solo);
         for (tr, l) in self.score.tracks.iter().zip(&self.lanes) {
-            let f = mix.get(&tr.name).unwrap_or(&default);
+            let f = settings(&tr.name);
             let gain = if f.mute || solo && !f.solo {
                 0.
             } else {
                 f.gain * master
             };
-            l.target.store(gain.to_bits(), Relaxed)
+            if let Some((_, bank)) = scene {
+                l.target[bank].store(gain.to_bits(), Relaxed);
+                l.fx.stage(&f.fx, bank);
+            } else {
+                for target in &l.target {
+                    target.store(gain.to_bits(), Relaxed);
+                }
+            }
         }
     }
     pub fn update_automation(&self, mix: &Mix, track: Option<&str>) {
@@ -181,8 +201,8 @@ impl Ramp {
         part[1] *= gain * (2. * pan).min(1.);
     }
 
-    fn step(&mut self, level: &Level, fade: u32) -> f32 {
-        let x = f32::from_bits(level.target.load(Relaxed));
+    fn step(&mut self, target: &AtomicU32, fade: u32) -> f32 {
+        let x = f32::from_bits(target.load(Relaxed));
         if x != self.target {
             self.target = x;
             self.left = fade
@@ -553,7 +573,7 @@ impl Renderer {
             .lanes
             .iter()
             .map(|l| {
-                let gain = f32::from_bits(l.target.load(Relaxed));
+                let gain = f32::from_bits(l.target[0].load(Relaxed));
                 Ramp {
                     gain,
                     target: gain,
@@ -586,6 +606,9 @@ impl Renderer {
     }
     pub fn frames(&self) -> u64 {
         *self.beats.last().unwrap()
+    }
+    pub(crate) fn beat_boundary(&self) -> bool {
+        self.position == self.beats[self.beat]
     }
     pub fn boundary(&self) -> bool {
         self.position == self.beats[4 * self.cycle]
@@ -647,6 +670,9 @@ impl Renderer {
         }
     }
     pub fn render(&mut self) -> Stereo {
+        self.render_bank(0)
+    }
+    pub(crate) fn render_bank(&mut self, bank: usize) -> Stereo {
         let frame = self.position;
         while let Some(&hit) = self.hits.get(self.cursor).filter(|h| h.frame == frame) {
             if self.voices.len() == POLYPHONY {
@@ -677,8 +703,8 @@ impl Renderer {
         let limit = if jump { 2. } else { self.edit_step };
         for (i, part) in self.parts.iter_mut().enumerate() {
             let level = &self.controls.lanes[i];
-            self.fx[i].process(&level.fx, frame, self.beat, fraction, jump, part);
-            let gain = self.ramps[i].step(level, self.fade) * edge;
+            self.fx[i].process(&level.fx, bank, frame, self.beat, fraction, jump, part);
+            let gain = self.ramps[i].step(&level.target[bank], self.fade) * edge;
             if let Some(table) = level.automation.get() {
                 self.ramps[i].automate(table, self.beat, fraction, limit, part);
             }

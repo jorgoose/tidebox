@@ -271,6 +271,21 @@ impl Studio {
             status,
         );
         ui.separator();
+        if !self.performance.visible
+            && let Some((name, color)) = self.scene_status()
+        {
+            let status = if self.performance.pending.is_some() {
+                "Queued"
+            } else {
+                "Scene"
+            };
+            ui.add_sized(
+                [146., 24.],
+                Label::new(RichText::new(format!("{status}: {name}")).color(color)).truncate(),
+            )
+            .on_hover_text(name);
+            ui.separator();
+        }
         let mut notices = Vec::new();
         if let Some(e) = &self.error {
             notices.push((Notice::Audio, RED, e.clone()));

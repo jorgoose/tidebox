@@ -298,6 +298,12 @@ mod tests {
             beat: 5,
             value: 0.25,
         });
+        let score = tidebox::compile(r#"track("Lead", note("c4"));"#).unwrap();
+        doc.scenes.slots[2] = Some(tidebox::project::Scene::capture(
+            "Room".into(),
+            &score.tracks,
+            &doc.mix,
+        ));
         let origin = Some(base.path().join("original.tide"));
         for path in [origin.clone(), None] {
             let mut r = Recovery::open(base.path()).unwrap();

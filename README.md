@@ -20,6 +20,10 @@ Drag across the ruler, open **Regions**, enter a name and choose **Add region**.
 
 Overlapping regions stack in separate rows. **Regions → Edit** lets you rename a region, replace its cycles with the current selection or remove it. Shortening the arrangement keeps out-of-range regions in the list until you edit them or extend the arrangement again.
 
+**Scenes** opens eight performance slots. Click an empty slot, name the scene and choose **Capture**. Right-click a filled slot to rename it, replace its mix or clear it. Scenes save track levels, mute, solo, effect settings and bypass states by track name. Master level, score, automation and loop selection stay independent. Automation still overrides a recalled parameter.
+
+Click a scene or press **Ctrl+1–8** from the editor, even with the bank hidden. **Now**, **Beat** or **Cycle** sets when the mix changes during playback. Gold means queued, teal means current. Launch a different scene to replace a cue, or trigger the queued slot again to cancel. Stop, manual mixer edits and changing launch timing also cancel a pending cue. When stopped, recall is immediate and does not start playback. **Record** captures live switches; **Export** uses the mix in effect when clicked.
+
 **FX** on a mixer track opens its effects rack. Audio runs through three-band EQ, tempo-synced delay, stereo reverb and compression, then the track fader and automation. Click **Off** to enable an effect, **On** to bypass it without losing settings. Changes are live and saved with the track. Delay and reverb tails carry into selected-cycle exports; seeking or looping resets the rack's audio history.
 
 Choose **Draw** beside an effect parameter to open its lane in Arrangement. **Edit** returns to an existing curve. Points override the manual setting; right-click the last point or use **Clear curve** to restore it. Delay time snaps to the nearest listed subdivision.

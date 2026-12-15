@@ -12,6 +12,7 @@ mod automation;
 mod fx;
 mod mixer;
 mod regions;
+mod scenes;
 mod timeline;
 mod view;
 use eframe::egui::{self, Color32, Key, Modifiers, Panel, Ui, ViewportCommand};
@@ -107,6 +108,7 @@ pub struct Studio {
     automation: automation::Editor,
     fx_panel: Option<fx::Panel>,
     region_dialog: Option<regions::Editor>,
+    performance: scenes::Performance,
     reveal_region: Option<usize>,
     meters: Vec<mixer::Meter>,
     meter_time: Instant,
@@ -248,6 +250,7 @@ impl Studio {
             automation: automation::Editor::default(),
             fx_panel: None,
             region_dialog: None,
+            performance: scenes::Performance::default(),
             reveal_region: None,
             meters: Vec::new(),
             meter_time: Instant::now(),
@@ -404,25 +407,17 @@ impl Studio {
         self.project_changed();
     }
     fn track_automation_changed(&mut self, i: usize) {
+        self.manual_mix_edit();
         self.project_changed();
         let name = &self.score.tracks[i].name;
-        for controls in self
-            .live
-            .iter()
-            .map(|(_, controls)| controls)
-            .chain(self.submitted.iter().map(|s| &s.controls))
-        {
+        for controls in self.playing_controls() {
             controls.update_automation(&self.doc.mix, Some(name));
         }
     }
     fn mix_changed(&mut self) {
+        self.manual_mix_edit();
         self.project_changed();
-        for controls in self
-            .live
-            .iter()
-            .map(|(_, controls)| controls)
-            .chain(self.submitted.iter().map(|s| &s.controls))
-        {
+        for controls in self.playing_controls() {
             controls.update(&self.doc.mix, self.doc.master);
         }
     }
@@ -440,6 +435,7 @@ impl Studio {
         self.help
             || self.region_dialog.is_some()
             || self.fx_panel.is_some()
+            || self.performance.editor.is_some()
             || self.confirm.is_some()
             || self.browser.is_some()
             || self.preview.is_some()
@@ -460,6 +456,7 @@ impl Studio {
         })
     }
     fn stop(&mut self) {
+        self.settle_scene(true);
         self.stop_audition();
         self.generation += 1;
         self.requested = None;
@@ -665,6 +662,10 @@ impl Studio {
                         Ok((r, source)) => {
                             r.controls.update(&self.doc.mix, self.doc.master);
                             r.controls.update_automation(&self.doc.mix, None);
+                            if let Some((i, launch)) = self.performance.pending {
+                                let scene = self.doc.scenes.slots[i].as_ref().unwrap();
+                                launch.stage(&r.controls, scene, &self.doc.mix, self.doc.master);
+                            }
                             self.submitted.push(Submission {
                                 generation: g,
                                 draft: rev,
@@ -712,6 +713,7 @@ impl Studio {
             }
         }
         self.reconcile_audio();
+        self.settle_scene(false);
     }
     fn reconcile_audio(&mut self) {
         let Some(audio) = &mut self.audio else { return };
@@ -822,6 +824,8 @@ impl Studio {
         self.preview = None;
         self.region_dialog = None;
         self.fx_panel = None;
+        self.performance = scenes::Performance::default();
+        self.performance.visible = self.doc.scenes.slots.iter().any(Option::is_some);
         self.automation = automation::Editor::from_mix(&self.doc.mix);
         self.zoom = 1.;
         self.clear_loop();
@@ -847,6 +851,7 @@ impl Studio {
     fn menus(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding.x = 4.;
             ui.menu_button("File", |ui| {
                 for (label, action) in [("New", Replace::New), ("Open…", Replace::Open)] {
                     if ui.button(label).clicked() {
@@ -891,11 +896,17 @@ impl Studio {
                 }
             });
             self.view_menu(ui);
+            ui.toggle_value(&mut self.performance.visible, "Scenes")
+                .on_hover_text("Performance scenes · Ctrl+1–8");
         });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.confirm.is_none() && self.recovery.as_ref().is_some_and(Recovery::offering) {
             self.recovery_dialog(ctx);
+            return;
+        }
+        if self.performance.editor.is_some() {
+            self.scene_dialog(ctx);
             return;
         }
         if self.region_dialog.is_some() {
@@ -1051,6 +1062,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                             ("Shift+F3 / F3", "Previous / next match"),
                             ("Ctrl++ / − / 0", "Larger / smaller / reset editor text"),
                             ("Alt+M / S", "Mute / solo selected track"),
+                            ("Ctrl+1–8", "Launch a performance scene"),
                         ] {
                             ui.monospace(keys);
                             ui.label(action);
@@ -1098,6 +1110,8 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                 self.region_dialog = None;
             } else if self.fx_panel.is_some() {
                 self.fx_panel = None;
+            } else if self.performance.editor.is_some() {
+                self.performance.editor = None;
             } else if self.help {
                 self.help = false;
                 self.editor_state.focus = true;
@@ -1129,6 +1143,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
                 self.preview = None;
                 self.region_dialog = None;
                 self.fx_panel = None;
+                self.performance.editor = None;
                 self.help = false;
                 self.replace(Replace::Close, &ctx);
                 if self.closing {
@@ -1151,6 +1166,7 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
         let shortcut = |key| take_key(&ctx, Modifiers::CTRL, key);
         if !stopped && !escaped && !self.modal_open() {
             if !self.search_focused(&ctx) {
+                self.scene_keys(&ctx);
                 if shortcut(Key::Enter) {
                     self.play(&ctx)
                 }
@@ -1165,6 +1181,17 @@ major minor dorian phrygian mixolydian pentatonic chromatic"#);
             .exact_size(60.)
             .frame(egui::Frame::NONE.fill(RAIL))
             .show(ui, |ui| self.top(ui));
+        if self.performance.visible {
+            Panel::top("scenes")
+                .resizable(false)
+                .exact_size(42.)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(10, 4)),
+                )
+                .show(ui, |ui| self.scene_strip(ui));
+        }
         let mut rail = Panel::bottom("feedback")
             .exact_size(28.)
             .frame(egui::Frame::NONE.fill(RAIL))
@@ -1512,6 +1539,83 @@ mod tests {
         }
         assert!(h.state().export_status.is_none());
     }
+    #[test]
+    fn scene_cue_follows_apply_and_loop_but_not_cancel_or_stop() {
+        use tidebox::project::{Quantize, Scene};
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let source = r#"setcpm(60);length(3);track("A", note("a4"));"#;
+        app.load_document(Project::new(source), None);
+        let rev = app.draft;
+        let mut cb = offline_audio(&mut app, 8000);
+        queue_ready(&mut app, 1, rev, source);
+        cb.fill(&mut [0f32; 64], 1);
+        app.poll(&ctx);
+        let scene = Scene::capture("Dry".into(), &app.score.tracks, &app.doc.mix);
+        let mut mute = scene.clone();
+        mute.tracks.get_mut("A").unwrap().mute = true;
+        app.doc.scenes.slots[0] = Some(mute);
+        app.doc.scenes.slots[1] = Some(scene);
+        app.launch_scene(0);
+        app.launch_scene(0);
+        assert!(!app.audio.as_ref().unwrap().scene_pending());
+        app.launch_scene(1);
+        app.launch_scene(0);
+        assert!(!app.doc.mix["A"].mute && !app.dirty);
+        app.selection = Some(0..1);
+        app.loop_enabled = true;
+        app.publish_loop();
+        queue_ready(&mut app, 2, rev, source);
+        let mut samples = vec![0f32; 8000 - 64];
+        cb.fill(&mut samples, 1);
+        app.poll(&ctx);
+        assert!(samples.iter().any(|v| v.abs() > 0.01));
+        assert!(!app.doc.mix["A"].mute && app.performance.pending.is_some());
+        cb.fill(&mut samples[..512], 1);
+        app.poll(&ctx);
+        assert_eq!(app.audio.as_ref().unwrap().active(), 2);
+        assert!(samples[64..512].iter().all(|&x| x == 0.));
+        assert!(app.doc.mix["A"].mute && app.dirty && app.performance.pending.is_none());
+        assert_eq!(app.draft, rev);
+        app.doc.scenes.launch = Quantize::Beat;
+        app.launch_scene(1);
+        app.stop();
+        assert!(app.performance.pending.is_none() && app.doc.mix["A"].mute);
+        assert!(!app.audio.as_ref().unwrap().scene_pending());
+    }
+
+    #[test]
+    fn scene_shortcuts_recall_while_editing_but_not_in_modals() {
+        use tidebox::project::Scene;
+        let mut app = Studio::new(&egui::Context::default());
+        let source = app.doc.source.clone();
+        let mut scene = Scene::capture("Verse".into(), &app.score.tracks, &app.doc.mix);
+        scene.tracks.get_mut("Glass").unwrap().solo = true;
+        app.doc.scenes.slots[7] = Some(scene);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(960., 640.))
+            .build_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        h.key_press_modifiers(Modifiers::CTRL, Key::Num8);
+        h.run();
+        assert!(h.state().doc.mix["Glass"].solo && !h.state().running);
+        assert_eq!(h.state().doc.source, source);
+        h.get_by_label("Scenes").click();
+        h.run();
+        h.get_by_label("+  1").click();
+        h.run();
+        h.get_by_label("Performance scene 1");
+        h.state_mut().doc.mix.get_mut("Glass").unwrap().solo = false;
+        h.key_press_modifiers(Modifiers::CTRL, Key::Num8);
+        h.run();
+        assert!(!h.state().doc.mix["Glass"].solo);
+        h.key_press(Key::Escape);
+        h.run();
+        h.get_by_label("8  Verse").click();
+        h.run();
+        assert!(h.state().doc.mix["Glass"].solo);
+    }
+
     #[test]
     fn stopping_before_promotion_keeps_acknowledged_source() {
         let mut app = Studio::new(&egui::Context::default());

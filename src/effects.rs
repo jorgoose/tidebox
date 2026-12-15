@@ -162,16 +162,17 @@ impl Rack {
 
 #[derive(Default)]
 struct Target {
-    manual: AtomicU32,
+    manual: [AtomicU32; 2],
+    automated: std::sync::atomic::AtomicBool,
     beats: OnceLock<Box<[AtomicU32]>>,
 }
 impl Target {
-    fn publish(&self, value: f32, curve: &[Point], end: usize) {
-        if curve.is_empty() && self.beats.get().is_none() {
-            self.manual.store(value.to_bits(), Relaxed);
+    fn automate(&self, curve: &[Point], end: usize) {
+        if curve.first().is_none_or(|p| p.beat > end) {
+            self.automated.store(false, Publish);
             return;
         }
-        let values = curve_values(curve, end, value).map(f32::to_bits);
+        let values = curve_values(curve, end, 0.).map(f32::to_bits);
         if let Some(beats) = self.beats.get() {
             for (beat, value) in beats.iter().zip(values) {
                 beat.store(value, Relaxed);
@@ -180,34 +181,49 @@ impl Target {
             self.beats
                 .get_or_init(|| values.map(AtomicU32::new).collect());
         }
+        self.automated.store(true, Publish);
     }
-    fn read(&self, beat: usize, fraction: f32) -> f32 {
-        if let Some(beats) = self.beats.get() {
+    fn read(&self, bank: usize, beat: usize, fraction: f32) -> f32 {
+        if self.automated.load(Acquire) {
+            let beats = self.beats.get().unwrap();
             let a = f32::from_bits(beats[beat].load(Relaxed));
             let b = f32::from_bits(beats[beat + 1].load(Relaxed));
             a + (b - a) * fraction
         } else {
-            f32::from_bits(self.manual.load(Relaxed))
+            f32::from_bits(self.manual[bank].load(Relaxed))
         }
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Control {
-    enabled: AtomicU32,
+    enabled: [AtomicU32; 2],
     targets: [Target; COUNT],
 }
 impl Control {
     pub fn publish(&self, rack: &Rack, beats: usize) {
+        for effect in ORDER {
+            for &p in effect.params() {
+                let target = &self.targets[p as usize];
+                if let Some(curve) = rack.curves.get(&p) {
+                    target.automate(curve, beats);
+                } else if target.automated.load(Relaxed) {
+                    target.automated.store(false, Publish);
+                }
+            }
+        }
+        self.stage(rack, 0);
+        self.stage(rack, 1);
+    }
+    pub fn stage(&self, rack: &Rack, bank: usize) {
         let mut enabled = 0;
         for &effect in &rack.enabled {
             enabled |= 1 << effect as usize;
             for &p in effect.params() {
-                let curve = rack.curves.get(&p).map_or(&[][..], Vec::as_slice);
-                self.targets[p as usize].publish(rack.value(p), curve, beats);
+                self.targets[p as usize].manual[bank].store(rack.value(p).to_bits(), Relaxed);
             }
         }
-        self.enabled.store(enabled, Publish);
+        self.enabled[bank].store(enabled, Publish);
     }
 }
 
@@ -246,6 +262,7 @@ impl Processor {
         &mut self,
         effect: Effect,
         control: &Control,
+        bank: usize,
         beat: usize,
         fraction: f32,
         init: bool,
@@ -253,7 +270,7 @@ impl Processor {
         let mut changed = init;
         for &param in effect.params() {
             let i = param as usize;
-            let mut target = control.targets[i].read(beat, fraction);
+            let mut target = control.targets[i].read(bank, beat, fraction);
             if param == Division {
                 target = target.round();
             } else if !init {
@@ -284,13 +301,14 @@ impl Processor {
     pub fn process(
         &mut self,
         control: &Control,
+        bank: usize,
         frame: u64,
         beat: usize,
         fraction: f32,
         jump: bool,
         pair: &mut Stereo,
     ) {
-        let enabled = control.enabled.load(Acquire);
+        let enabled = control.enabled[bank].load(Acquire);
         if enabled | self.running == 0 {
             return;
         }
@@ -313,7 +331,7 @@ impl Processor {
             // Coefficients run at control rate, aligned to absolute time so
             // exports and live rendering do not depend on audio block size.
             if on && (init || frame % 32 == 0 || fraction == 0.) {
-                self.configure(effect, control, beat, fraction, init);
+                self.configure(effect, control, bank, beat, fraction, init);
                 self.running |= bit;
             }
             let target = if !on {

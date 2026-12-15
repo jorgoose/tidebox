@@ -1,4 +1,8 @@
-use crate::engine::Mix;
+use crate::{
+    Track,
+    effects::Rack,
+    engine::{Fader, Mix},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, ops::Range, path::Path};
 
@@ -16,6 +20,73 @@ impl Region {
     }
 }
 
+pub const SLOTS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quantize {
+    Now,
+    Beat,
+    #[default]
+    Cycle,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scene {
+    pub name: String,
+    pub tracks: Mix,
+}
+
+impl Scene {
+    pub fn capture(name: String, tracks: &[Track], mix: &Mix) -> Self {
+        let tracks = tracks
+            .iter()
+            .map(|t| {
+                let f = &mix[&t.name];
+                let settings = Fader {
+                    gain: f.gain,
+                    mute: f.mute,
+                    solo: f.solo,
+                    fx: Rack {
+                        enabled: f.fx.enabled.clone(),
+                        values: f.fx.values.clone(),
+                        ..Rack::default()
+                    },
+                    ..Fader::default()
+                };
+                (t.name.clone(), settings)
+            })
+            .collect();
+        Self { name, tracks }
+    }
+
+    // Automation belongs to the arrangement, not the scene.
+    pub fn recall(&self, mix: &mut Mix) {
+        for (name, settings) in &self.tracks {
+            let Some(f) = mix.get_mut(name) else { continue };
+            f.gain = settings.gain;
+            f.mute = settings.mute;
+            f.solo = settings.solo;
+            f.fx.enabled.clone_from(&settings.fx.enabled);
+            f.fx.values.clone_from(&settings.fx.values);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scenes {
+    pub slots: [Option<Scene>; SLOTS],
+    pub launch: Quantize,
+}
+
+impl Scenes {
+    fn is_empty(&self) -> bool {
+        self.launch == Quantize::default() && self.slots.iter().all(Option::is_none)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -25,6 +96,8 @@ pub struct Project {
     pub master: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<Region>,
+    #[serde(default, skip_serializing_if = "Scenes::is_empty")]
+    pub scenes: Scenes,
 }
 impl Project {
     pub fn new(source: &str) -> Self {
@@ -34,6 +107,7 @@ impl Project {
             mix: Mix::new(),
             master: 0.8,
             regions: Vec::new(),
+            scenes: Scenes::default(),
         }
     }
     fn validate(&self) -> Result<(), String> {
@@ -60,6 +134,21 @@ impl Project {
                 {
                     return Err("Invalid automation value or beat order".into());
                 }
+            }
+        }
+        for scene in self.scenes.slots.iter().flatten() {
+            if !Region::valid_name(&scene.name)
+                || scene.tracks.is_empty()
+                || scene.tracks.iter().any(|(name, f)| {
+                    name.trim().is_empty()
+                        || !(0.0..=2.).contains(&f.gain)
+                        || !f.fx.valid()
+                        || !f.gain_curve.is_empty()
+                        || !f.pan_curve.is_empty()
+                        || !f.fx.curves.is_empty()
+                })
+            {
+                return Err("Invalid scene name or mixer snapshot".into());
             }
         }
         // A draft can be unfinished or shorter than its saved regions.
@@ -194,6 +283,72 @@ mod tests {
             .reverse();
         assert!(bad.save(&path).is_err());
         assert_eq!(Project::open(&path).unwrap(), doc);
+    }
+
+    #[test]
+    fn scenes_round_trip_by_name_without_replacing_automation() {
+        use crate::{
+            effects::{Effect, Param},
+            engine::Point,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scenes.tide");
+        let mut doc = Project::new(r#"track("A", note("a4"));track("B", silence());"#);
+        let score = crate::compile(&doc.source).unwrap();
+        doc.mix.insert("B".into(), Fader::default());
+        let f = doc.mix.entry("A".into()).or_default();
+        f.gain = 0.4;
+        f.solo = true;
+        f.fx.enabled.insert(Effect::Delay);
+        f.fx.values.insert(Param::Feedback, 0.8);
+        f.fx.curves.insert(
+            Param::Feedback,
+            vec![Point {
+                beat: 0,
+                value: 0.1,
+            }],
+        );
+        doc.scenes.slots[7] = Some(Scene::capture("Break".into(), &score.tracks, &doc.mix));
+        doc.scenes.launch = Quantize::Beat;
+        doc.save(&file).unwrap();
+        let saved = Project::open(&file).unwrap();
+        assert_eq!(saved, doc);
+        let mut current = Mix::new();
+        current.insert(
+            "New".into(),
+            Fader {
+                mute: true,
+                ..Default::default()
+            },
+        );
+        let f = current.entry("A".into()).or_default();
+        f.pan_curve.push(Point {
+            beat: 0,
+            value: 0.7,
+        });
+        f.fx.curves.insert(
+            Param::Feedback,
+            vec![Point {
+                beat: 2,
+                value: 0.9,
+            }],
+        );
+        saved.scenes.slots[7].as_ref().unwrap().recall(&mut current);
+        assert!(current["New"].mute && !current.contains_key("B"));
+        let f = &current["A"];
+        assert!(f.solo && f.fx.enabled.contains(&Effect::Delay));
+        assert_eq!((f.gain, f.fx.value(Param::Feedback)), (0.4, 0.8));
+        assert_eq!(f.pan_curve[0].value, 0.7);
+        assert_eq!(f.fx.curves[&Param::Feedback][0].value, 0.9);
+        doc.scenes.slots[7]
+            .as_mut()
+            .unwrap()
+            .tracks
+            .get_mut("A")
+            .unwrap()
+            .gain = 3.;
+        assert!(doc.save(&file).is_err());
+        assert_eq!(Project::open(&file).unwrap(), saved);
     }
 
     #[test]
