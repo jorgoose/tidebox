@@ -65,7 +65,7 @@ impl Studio {
                 self.loop_enabled = false;
                 self.publish_loop();
                 rewind = true;
-                if self.running || self.preparing || self.queued.is_some() {
+                if self.running || self.preparing || !self.submitted.is_empty() {
                     self.audition(ui.ctx(), 0);
                 }
             }
