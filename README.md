@@ -14,7 +14,7 @@ Tidebox starts stopped. **Ctrl+Enter** plays the draft, then applies changes on 
 
 **View** switches between Split, Score, Mix and Arrangement. Use **Expand** and **Restore** without interrupting playback. Select a mixer channel or lane, then **Alt+M** to mute or **Alt+S** to solo. Click a gain value to type it. Meters show the combined peak, with **OVER** held for one second above full scale.
 
-Click a cycle on the ruler to start or jump. Drag across cycles in either direction, then choose **Loop**. Stop retains the range; **Clear** removes it. **Return to start** leaves the loop and rewinds without stopping playback. Hover over a note to see its pitch. View, loop and sample root are session settings.
+Click a cycle on the ruler to start or jump. If the draft is still loading, click again to change the starting cycle without restarting the load. Drag across cycles in either direction, then choose **Loop**. Stop retains the range; **Clear** removes it. **Return to start** leaves the loop and rewinds without stopping playback. Hover over a note to see its pitch. View, loop and sample root are session settings.
 
 Drag across the ruler, open **Regions**, enter a name and choose **Add region**. **Ctrl+S** saves named regions in the project. Click a colored marker above the tracks or a name in **Regions** to recall its cycles without starting playback. An active loop follows the selection. For a WAV, choose **Export → Selected cycles**. **Clear** leaves saved regions intact.
 
@@ -59,7 +59,7 @@ Use **Audition** to monitor a sample without playing the draft. **Insert** repla
 
 ## Export
 
-**Export** defaults to **Full draft**, even without an output device. To export a phrase, drag across the arrangement ruler before opening **Export**, then choose **Selected cycles**. Loop can stay off. The mix and stems match the same slice of a full render: earlier audio is processed but not saved, so late selections take longer to render.
+**Export** defaults to **Full draft**, even without an output device. To export a phrase, drag across the arrangement ruler before opening **Export**, then choose **Selected cycles**. Loop can stay off. The mix and stems match the same slice of a full render. Dry exports skip earlier audio that can no longer affect the selection. Enabled effects or gain and pan automation require playback from the beginning to preserve tails and transitions.
 
 Check the track list, choose a parent folder and confirm the proposed destination with **Render**. Subsequent takes use `<project>-render-2`, `<project>-render-3` and so on without overwriting earlier takes. `mix.wav` and optional numbered stems are 48 kHz stereo 32-bit float. Stems include track and master levels; muted or solo-excluded lanes are silent. Float files preserve overs. The device output is clamped.
 

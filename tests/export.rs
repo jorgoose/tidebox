@@ -164,6 +164,110 @@ fn selected_mix_and_stems_are_bit_exact_crops() {
     }
 }
 
+fn make_kit(root: &Path) {
+    let kit = root.join("kit");
+    std::fs::create_dir_all(&kit).unwrap();
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(kit.join("0.wav"), spec).unwrap();
+    for i in 0..12000 {
+        let x = (i % 16384) as i16;
+        w.write_sample(x).unwrap();
+        w.write_sample(-x).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+#[test]
+fn late_dry_selections_match_full_mix_and_stems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("samples");
+    make_kit(&root);
+    let fixtures: [(&str, &str, Option<std::path::PathBuf>, &[&str]); 4] = [
+        (
+            "silence",
+            r#"setcpm(34.25);length(4);
+            track("Attack", arrange([3, silence()], [1, note("c4").s("sine").gain(0.1)]));"#,
+            None,
+            &["mix.wav", "01-Attack.wav"],
+        ),
+        (
+            "midcycle",
+            r#"setcpm(34.25);length(4);
+            track("Noise", s("noise*3").hpf(1200).release(0.2).gain(0.1));
+            track("Saw", note("c3*3").s("supersaw").lpf(820).release(0.3).gain(0.1));"#,
+            None,
+            &["mix.wav", "01-Noise.wav", "02-Saw.wav"],
+        ),
+        (
+            "kit",
+            r#"setcpm(34.25);length(4);
+            track("Kit", s("~ ~ ~ kit").speed(-0.1).gain(0.1));"#,
+            Some(root),
+            &["mix.wav", "01-Kit.wav"],
+        ),
+        (
+            "saturated",
+            r#"setcpm(34.25);length(4);
+            let p = s("~ ~ ~ noise").legato(1.1).release(0).gain(0.01);
+            let eight = stack([p,p,p,p,p,p,p,p]);
+            let group = stack([eight,eight,eight,eight,eight,eight,eight,eight]);
+            track("Hot", arrange([2, silence()], [1, stack([group,group])], [1, silence()]));
+            track("Gap", arrange([2, silence()], [1, s("~ ~ ~ noise").legato(0.9995).release(0)], [1, silence()]));
+            track("Next", arrange([3, silence()], [1, note("c4").s("saw").distort(4).gain(0.1)]));"#,
+            None,
+            &["mix.wav", "01-Hot.wav", "02-Gap.wav", "03-Next.wav"],
+        ),
+    ];
+    for (case, source, root, names) in fixtures {
+        let score = Arc::new(compile(source).unwrap());
+        let snapshot = || {
+            let mut s = take(&score);
+            s.root = root.clone();
+            s.name = case.into();
+            s
+        };
+        let base = tmp.path().join(case);
+        std::fs::create_dir(&base).unwrap();
+        let full = snapshot().bounce(&base, true, |_| {}).unwrap();
+        let frame = |i| score.frame(Time::from_integer(i), 48000);
+        let (start, end) = (frame(3), frame(4));
+        let mut heard = false;
+        for (label, stems) in [("mix", false), ("stems", true)] {
+            let mut progress = vec![];
+            let dir = snapshot()
+                .bounce_cycles_to(base.join(format!("crop-{label}")), 3..4, stems, |p| {
+                    progress.push(p)
+                })
+                .unwrap();
+            assert!(
+                progress.windows(2).all(|p| p[0] < p[1]),
+                "{case}/{label} progress {progress:?}"
+            );
+            assert_eq!(progress.last(), Some(&100), "{case}/{label}");
+            let files = &names[..if stems { names.len() } else { 1 }];
+            assert_eq!(dir.read_dir().unwrap().count(), files.len());
+            for &file in files {
+                let all = wav(&full, file, frame(4));
+                let expected = &all[2 * start as usize..2 * end as usize];
+                let actual = wav(&dir, file, end - start);
+                assert_eq!(actual.len(), expected.len(), "{case}/{label} {file}");
+                for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{case}/{label} {file} sample {i}");
+                }
+                if file == "mix.wav" && actual.iter().any(|&x| x != 0.) {
+                    heard = true;
+                }
+            }
+        }
+        assert!(heard, "{case}: selected mix is silent");
+    }
+}
+
 #[test]
 fn automated_stems_follow_track_names_and_absolute_crop_time() {
     let tmp = tempfile::tempdir().unwrap();
@@ -327,8 +431,11 @@ fn wav_limit_applies_only_to_saved_frames() {
     assert!(!dir.exists());
     let last = take(&score).cycle_frames(1023..1024).unwrap();
     assert_eq!(last.end - last.start, 576000);
-    let dir = take(&score)
-        .bounce_cycles_to(dir, 0..1, false, |_| {})
-        .unwrap();
-    assert!(wav(&dir, "mix.wav", 576000).iter().all(|&x| x == 0.));
+    for cycles in [0..1, 1023..1024] {
+        let destination = tmp.path().join(format!("cycle-{}", cycles.start));
+        let dir = take(&score)
+            .bounce_cycles_to(destination, cycles, false, |_| {})
+            .unwrap();
+        assert!(wav(&dir, "mix.wav", 576000).iter().all(|&x| x == 0.));
+    }
 }

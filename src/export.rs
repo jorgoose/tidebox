@@ -104,6 +104,7 @@ impl Snapshot {
             &self.mix,
             self.master,
         );
+        let restart = renderer.preroll_start(frames.start, &self.mix);
         fs::create_dir(&dir).map_err(|e| {
             format!(
                 "{}: {e}; choose an unused render destination",
@@ -125,7 +126,7 @@ impl Snapshot {
                 created.push(path);
                 writers.push(WavWriter::new(BufWriter::with_capacity(65536, f), spec)?)
             }
-            let mut done = 0;
+            let mut done = restart;
             let mut percent = 0;
             // Run the prefix once: seeking would lose filter, noise and release state.
             for (end, save) in [(frames.start, false), (frames.end, true)] {
@@ -148,7 +149,7 @@ impl Snapshot {
                         }
                     }
                     done += block;
-                    let next = (done * 100 / frames.end).min(99) as u32;
+                    let next = (((done - restart) * 100) / (frames.end - restart)).min(99) as u32;
                     if next != percent {
                         percent = next;
                         progress(percent)

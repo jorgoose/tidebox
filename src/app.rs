@@ -72,7 +72,7 @@ enum Replace {
     Close,
 }
 enum Job {
-    Play(u32, usize),
+    Play(u32),
     Preview,
 }
 struct ExportPreview {
@@ -126,7 +126,7 @@ pub struct Studio {
     generation: u64,
     requested: Option<u64>,
     running: bool,
-    preparing: bool,
+    preparing_cycle: Option<usize>,
     live: Option<Playing>,
     submitted: Vec<Submission>,
     audio: Option<Audio>,
@@ -233,7 +233,7 @@ impl ExportPreview {
             None => ui.weak("Drag the arrangement ruler to select cycles."),
             Some(Err(error)) => ui.colored_label(p.danger, error),
             Some(Ok(_)) if self.selected_only => {
-                ui.weak("Exact crop · Earlier audio is processed but not saved.")
+                ui.weak("Exact crop · Only necessary earlier audio is replayed, not saved.")
             }
             Some(Ok(_)) => ui.weak(""),
         };
@@ -277,7 +277,7 @@ impl Studio {
             generation: 0,
             requested: None,
             running: false,
-            preparing: false,
+            preparing_cycle: None,
             live: None,
             submitted: Vec::new(),
             audio: None,
@@ -469,7 +469,7 @@ impl Studio {
         self.stop_audition();
         self.generation += 1;
         self.requested = None;
-        self.preparing = false;
+        self.preparing_cycle = None;
         self.running = false;
         self.live = None;
         self.meters.fill(mixer::Meter::default());
@@ -528,6 +528,8 @@ impl Studio {
             if let Some(audio) = &self.audio {
                 audio.seek(cycle)
             }
+        } else if self.requested == Some(self.draft) && self.preparing_cycle.is_some() {
+            self.preparing_cycle = Some(cycle);
         } else {
             self.play_from(ctx, cycle)
         }
@@ -542,6 +544,15 @@ impl Studio {
         self.retry = false;
         Ok(self.audio.as_ref().unwrap().rate)
     }
+    fn begin_play(&mut self, cycle: usize) {
+        self.publish_loop();
+        self.reconcile_audio();
+        self.generation += 1;
+        self.requested = Some(self.draft);
+        self.preparing_cycle = Some(cycle);
+        let audio = self.audio.as_mut().unwrap();
+        audio.request(self.generation);
+    }
     fn play_from(&mut self, ctx: &egui::Context, cycle: usize) {
         let rate = match self.ensure_audio() {
             Ok(rate) => rate,
@@ -550,14 +561,8 @@ impl Studio {
                 return;
             }
         };
-        self.publish_loop();
-        self.reconcile_audio();
-        self.generation += 1;
-        self.requested = Some(self.draft);
-        self.preparing = true;
-        let audio = self.audio.as_mut().unwrap();
-        audio.request(self.generation);
-        self.job(ctx, Job::Play(rate, cycle))
+        self.begin_play(cycle);
+        self.job(ctx, Job::Play(rate))
     }
     fn check_source(&mut self, ctx: &egui::Context) {
         let Some(due) = self.check_due else { return };
@@ -604,21 +609,14 @@ impl Studio {
         std::thread::spawn(move || {
             let score = compile(&source).map(Arc::new);
             let reply = match job {
-                Job::Play(rate, cycle) => Reply::Ready(
+                Job::Play(rate) => Reply::Ready(
                     g,
                     rev,
                     score
                         .and_then(|s| {
                             samples::prepare(s, root.as_deref(), false).map_err(Diagnostic::from)
                         })
-                        .map(|p| {
-                            let start = cycle.min(p.score.cycles as usize - 1);
-                            let mut renderer = Box::new(Renderer::new(p, rate, &mix, master));
-                            if start != 0 {
-                                renderer.seek_cycle(start as u64);
-                            }
-                            (renderer, source)
-                        }),
+                        .map(|p| (Box::new(Renderer::new(p, rate, &mix, master)), source)),
                 ),
                 Job::Preview => Reply::Preview(
                     rev,
@@ -662,13 +660,20 @@ impl Studio {
                     }
                 }
                 Reply::Ready(g, rev, res) if g == self.generation => {
-                    self.preparing = false;
+                    let Some(start) = self.preparing_cycle.take() else {
+                        continue;
+                    };
                     if rev != self.draft {
                         self.requested = None;
                         continue;
                     }
                     match res {
-                        Ok((r, source)) => {
+                        Ok((mut r, source)) => {
+                            let start =
+                                start.min(r.controls.score.cycles.saturating_sub(1) as usize);
+                            if start != 0 {
+                                r.seek_cycle(start as u64);
+                            }
                             r.controls.update(&self.doc.mix, self.doc.master);
                             r.controls.update_automation(&self.doc.mix, None);
                             if let Some((i, launch)) = self.performance.pending {
@@ -1322,7 +1327,7 @@ mod tests {
     fn queue_ready(app: &mut Studio, generation: u64, draft: u64, source: &str) -> Arc<Controls> {
         app.generation = generation;
         app.requested = Some(draft);
-        app.preparing = true;
+        app.preparing_cycle = Some(0);
         app.audio.as_mut().unwrap().request(generation);
         let renderer = renderer_for(source, 8000);
         let controls = renderer.controls.clone();
@@ -1428,7 +1433,7 @@ mod tests {
         h.get_by_label("Selected cycles").click();
         h.run();
         h.get_by_label("2 cycles  /  4.00 s  /  48 kHz stereo float");
-        h.get_by_label("Exact crop · Earlier audio is processed but not saved.");
+        h.get_by_label("Exact crop · Only necessary earlier audio is replayed, not saved.");
         h.get_by_label("Full draft").click();
         h.run();
         h.get_by_label(FULL);
@@ -1680,7 +1685,7 @@ mod tests {
         app.doc.source = "broken!".into();
         app.source_changed();
         let draft_c = app.draft;
-        app.play_from(&ctx, 0);
+        app.begin_play(0);
         let generation_c = app.generation;
         app.tx
             .send(Reply::Ready(generation_c, draft_c, Err("bad C".into())))
@@ -1720,7 +1725,7 @@ mod tests {
         app.doc.source = "broken!".into();
         app.source_changed();
         let draft_c = app.draft;
-        app.play_from(&ctx, 0);
+        app.begin_play(0);
         let generation_c = app.generation;
         assert_eq!(app.submitted.len(), 1);
         let renderer_c = renderer_for(SRC_C, 8000);
@@ -1762,7 +1767,7 @@ mod tests {
         app.doc.source = "broken!".into();
         app.source_changed();
         let draft_c = app.draft;
-        app.play_from(&ctx, 0);
+        app.begin_play(0);
         let generation_c = app.generation;
         app.tx
             .send(Reply::Ready(generation_c, draft_c, Err("bad C".into())))
@@ -1912,6 +1917,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn perf_workspace() {
+        use std::time::{Duration, Instant};
+
+        let ctx = egui::Context::default();
+        let prism = include_str!("../examples/prism.rhai");
+        let long = format!("{prism}\n{}", "// line 0123456789\n".repeat(500));
+        for (name, source) in [
+            ("prism", prism),
+            ("long", long.as_str()),
+            ("dense", r#"length(64);track("Dense",note("a4*128"));"#),
+        ] {
+            let mut app = Studio::new(&ctx);
+            app.load_document(Project::new(source), None);
+            app.workspace = Workspace::Split;
+            app.performance.visible = true;
+            app.running = true;
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(960., 640.))
+                .with_context_setup(theme::install)
+                .build_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+            h.run();
+            let mut count = 0;
+            let mut times = [0.; 5];
+            for batch in &mut times {
+                let start = Instant::now();
+                let mut n = 0;
+                while start.elapsed() < Duration::from_millis(5) {
+                    h.step();
+                    n += 1;
+                }
+                *batch = start.elapsed().as_secs_f64() * 1e6 / n as f64;
+                count += n;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "workspace-{name} CPU us/frame median={:.3} min={:.3} max={:.3} n={count} batches=5",
+                times[2], times[0], times[4]
+            );
+        }
+        let mut app = Studio::new(&ctx);
+        let _callback = offline_audio(&mut app, 8000);
+        let before = app.generation;
+        for i in 0..10 {
+            app.audition(&ctx, i % 4);
+        }
+        println!("stopped ruler preparations={}", app.generation - before);
+    }
+
+    #[test]
     fn layout_cache_and_transport_stay_in_sync() {
         let mut app = Studio::new(&egui::Context::default());
         app.load_document(Project::new("// λ\ntrack(\"A\",note(\"c4\"));"), None);
@@ -2050,5 +2105,444 @@ mod tests {
         h.key_press_modifiers(Modifiers::CTRL, Key::Period);
         h.run();
         assert!(!h.state().running);
+    }
+
+    #[test]
+    fn stopped_ruler_requests_coalesce_into_one_preparation() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft = app.draft;
+        let before = app.generation;
+        app.begin_play(0);
+        assert_eq!(app.generation, before + 1);
+        assert_eq!(app.preparing_cycle, Some(0));
+        assert_eq!(app.requested, Some(draft));
+        for cycle in [1, 3, 2] {
+            app.audition(&ctx, cycle);
+            assert_eq!(app.generation, before + 1);
+            assert_eq!(app.preparing_cycle, Some(cycle));
+        }
+        assert_eq!(app.requested, Some(draft));
+        let generation = app.generation;
+        app.tx
+            .send(Reply::Ready(
+                generation,
+                draft,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.submitted.len(), 1);
+        callback.fill(&mut [0f32; 128], 1);
+        app.poll(&ctx);
+        assert_eq!(app.audio.as_ref().unwrap().position(), 32128);
+        assert_eq!(app.last_played.as_deref(), Some(SRC_B));
+        assert!(app.running);
+        assert_eq!(app.score.tracks[0].name, "Bravo");
+    }
+
+    #[test]
+    fn stopped_ruler_admits_new_preparations_after_stop_edits_root_and_submission() {
+        let ctx = egui::Context::default();
+
+        {
+            let mut app = Studio::new(&ctx);
+            let _callback = offline_audio(&mut app, 8000);
+            app.doc.source = SRC_B.into();
+            app.source_changed();
+            let draft = app.draft;
+            app.begin_play(2);
+            let old = app.generation;
+            app.stop();
+            let stopped = app.generation;
+            app.tx
+                .send(Reply::Ready(
+                    old,
+                    draft,
+                    Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+                ))
+                .unwrap();
+            app.poll(&ctx);
+            assert_eq!(app.preparing_cycle, None);
+            assert_eq!(app.requested, None);
+            assert!(app.submitted.is_empty());
+            assert!(app.live.is_none());
+            assert!(!app.running);
+            assert_eq!(app.audio.as_ref().unwrap().position(), 0);
+            app.audition(&ctx, 1);
+            assert_eq!(app.generation, stopped + 1);
+            assert_eq!(app.preparing_cycle, Some(1));
+            assert_eq!(app.requested, Some(draft));
+            assert!(!app.running);
+            app.stop();
+        }
+
+        {
+            let mut app = Studio::new(&ctx);
+            let _callback = offline_audio(&mut app, 8000);
+            app.doc.source = SRC_B.into();
+            app.source_changed();
+            app.begin_play(0);
+            let before = app.generation;
+            app.doc.source = SRC_C.into();
+            app.source_changed();
+            let draft = app.draft;
+            app.audition(&ctx, 2);
+            assert_eq!(app.generation, before + 1);
+            assert_eq!(app.preparing_cycle, Some(2));
+            assert_eq!(app.requested, Some(draft));
+            app.stop();
+        }
+
+        {
+            let mut app = Studio::new(&ctx);
+            let _callback = offline_audio(&mut app, 8000);
+            app.doc.source = SRC_B.into();
+            app.source_changed();
+            app.begin_play(0);
+            let before = app.generation;
+            app.set_root(Some("samples".into()));
+            let draft = app.draft;
+            app.audition(&ctx, 2);
+            assert_eq!(app.generation, before + 1);
+            assert_eq!(app.preparing_cycle, Some(2));
+            assert_eq!(app.requested, Some(draft));
+            app.stop();
+        }
+
+        {
+            let mut app = Studio::new(&ctx);
+            let _callback = offline_audio(&mut app, 8000);
+            app.doc.source = SRC_B.into();
+            app.source_changed();
+            let draft = app.draft;
+            let controls = queue_ready(&mut app, 1, draft, SRC_B);
+            assert!(Arc::ptr_eq(&app.submitted[0].controls, &controls));
+            assert_eq!(app.preparing_cycle, None);
+            assert!(!app.running);
+            let before = app.generation;
+            app.audition(&ctx, 2);
+            assert_eq!(app.generation, before + 1);
+            assert_eq!(app.preparing_cycle, Some(2));
+            assert_eq!(app.requested, Some(draft));
+            assert_eq!(app.submitted.len(), 1);
+            app.stop();
+        }
+    }
+
+    #[test]
+    fn stopped_ruler_clamps_cycles_and_ignores_duplicate_completion() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft = app.draft;
+        app.begin_play(0);
+        let generation = app.generation;
+        app.audition(&ctx, 99);
+        assert_eq!(app.generation, generation);
+        assert_eq!(app.preparing_cycle, Some(99));
+        app.tx
+            .send(Reply::Ready(
+                generation,
+                draft,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.submitted.len(), 1);
+        app.tx
+            .send(Reply::Ready(
+                generation,
+                draft,
+                Ok((renderer_for(SRC_C, 8000), SRC_C.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.submitted.len(), 1);
+        callback.fill(&mut [0f32; 128], 1);
+        app.poll(&ctx);
+        assert_eq!(app.audio.as_ref().unwrap().position(), 48128);
+        assert_eq!(app.last_played.as_deref(), Some(SRC_B));
+        assert_eq!(app.score.tracks[0].name, "Bravo");
+    }
+
+    #[test]
+    fn failed_preparation_clears_and_retry_is_admitted() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft = app.draft;
+        app.begin_play(0);
+        let failed = app.generation;
+        app.tx
+            .send(Reply::Ready(failed, draft, Err("bad".into())))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(
+            app.diagnostic.as_ref().map(|d| d.message.as_str()),
+            Some("bad")
+        );
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.requested, None);
+        assert!(app.submitted.is_empty());
+        assert!(!app.running);
+
+        app.audition(&ctx, 1);
+        let retry = app.generation;
+        assert_eq!(retry, failed + 1);
+        assert_eq!(app.preparing_cycle, Some(1));
+        assert_eq!(app.requested, Some(draft));
+        assert!(app.diagnostic.is_none());
+        app.tx
+            .send(Reply::Ready(
+                retry,
+                draft,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.submitted.len(), 1);
+        callback.fill(&mut [0f32; 128], 1);
+        app.poll(&ctx);
+        assert_eq!(app.audio.as_ref().unwrap().position(), 16128);
+        assert_eq!(app.last_played.as_deref(), Some(SRC_B));
+        assert!(app.running);
+    }
+
+    #[test]
+    fn running_ruler_seek_does_not_start_preparation() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft = app.draft;
+        app.begin_play(0);
+        let generation = app.generation;
+        app.tx
+            .send(Reply::Ready(
+                generation,
+                draft,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        callback.fill(&mut [0f32; 128], 1);
+        app.poll(&ctx);
+        assert!(app.running);
+        assert_eq!(app.audio.as_ref().unwrap().position(), 128);
+        let live = app.live.as_ref().unwrap().1.clone();
+        app.audition(&ctx, 2);
+        assert_eq!(app.generation, generation);
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.requested, None);
+        assert!(app.submitted.is_empty());
+        callback.fill(&mut [0f32; 128], 1);
+        assert_eq!(app.audio.as_ref().unwrap().position(), 32128);
+        app.poll(&ctx);
+        assert!(Arc::ptr_eq(&app.live.as_ref().unwrap().1, &live));
+        assert_eq!(app.last_played.as_deref(), Some(SRC_B));
+        assert!(app.running);
+    }
+
+    #[test]
+    fn stale_draft_and_root_completions_are_rejected() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let _callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft_b = app.draft;
+        let score = app.score.clone();
+        app.begin_play(0);
+        let generation = app.generation;
+        app.doc.source = SRC_C.into();
+        app.source_changed();
+        let draft_c = app.draft;
+        assert_ne!(draft_b, draft_c);
+        app.tx
+            .send(Reply::Ready(
+                generation,
+                draft_b,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.requested, None);
+        assert!(app.submitted.is_empty());
+        assert!(app.live.is_none());
+        assert!(!app.running);
+        assert!(Arc::ptr_eq(&app.score, &score));
+
+        app.begin_play(0);
+        let generation = app.generation;
+        app.set_root(Some("samples".into()));
+        let draft_r = app.draft;
+        assert_ne!(draft_c, draft_r);
+        app.tx
+            .send(Reply::Ready(
+                generation,
+                draft_c,
+                Ok((renderer_for(SRC_C, 8000), SRC_C.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.requested, None);
+        assert!(app.submitted.is_empty());
+        assert!(app.live.is_none());
+        assert!(!app.running);
+        assert!(Arc::ptr_eq(&app.score, &score));
+    }
+
+    #[test]
+    fn stale_completions_preserve_newer_preparation_and_audible_revision() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        let draft = app.draft;
+        app.begin_play(0);
+        let stale = app.generation;
+        app.begin_play(1);
+        let current = app.generation;
+        assert_eq!(app.preparing_cycle, Some(1));
+        app.tx
+            .send(Reply::Ready(
+                stale,
+                draft,
+                Ok((renderer_for(SRC_C, 8000), SRC_C.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.generation, current);
+        assert_eq!(app.preparing_cycle, Some(1));
+        assert_eq!(app.requested, Some(draft));
+        assert!(app.submitted.is_empty());
+        assert_eq!(app.audio.as_ref().unwrap().active(), 0);
+        app.tx
+            .send(Reply::Ready(
+                current,
+                draft,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.preparing_cycle, None);
+        assert_eq!(app.submitted.len(), 1);
+        callback.fill(&mut [0f32; 128], 1);
+        app.poll(&ctx);
+        assert!(app.running);
+        let position = app.audio.as_ref().unwrap().position();
+        assert_eq!(position, 16128);
+        let live = app.live.as_ref().unwrap().1.clone();
+        let active = app.audio.as_ref().unwrap().active();
+        assert_eq!(active, current);
+
+        app.begin_play(2);
+        let newer = app.generation;
+        app.tx
+            .send(Reply::Ready(
+                stale,
+                draft,
+                Ok((renderer_for(SRC_C, 8000), SRC_C.into())),
+            ))
+            .unwrap();
+        app.poll(&ctx);
+        assert_eq!(app.generation, newer);
+        assert_eq!(app.preparing_cycle, Some(2));
+        assert!(app.submitted.is_empty());
+        assert!(Arc::ptr_eq(&app.live.as_ref().unwrap().1, &live));
+        assert_eq!(app.last_played.as_deref(), Some(SRC_B));
+        assert_eq!(app.audio.as_ref().unwrap().active(), active);
+        assert_eq!(app.audio.as_ref().unwrap().position(), position);
+        assert!(app.running);
+    }
+
+    #[test]
+    fn ruler_clicks_coalesce_and_seek_through_draw() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        app.load_document(Project::new(SRC_B), None);
+        let mut callback = offline_audio(&mut app, 8000);
+        app.workspace = Workspace::Split;
+        app.begin_play(0);
+        let draft = app.draft;
+        let before = app.generation;
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(960., 640.))
+            .build_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
+        h.run();
+        let header = h.get_by_label("Arrangement").rect();
+        let x = 628.;
+        let hint = "Click a cycle to play · drag either way to select · Loop repeats the range";
+        let ruler_y = (0..80)
+            .map(|offset| header.center().y + 16. + offset as f32)
+            .find(|&y| {
+                h.event(egui::Event::PointerMoved(egui::pos2(x, y)));
+                h.step();
+                h.state().hint == Some(hint)
+            })
+            .expect("timeline ruler hit area");
+        h.event(egui::Event::PointerMoved(egui::pos2(x, ruler_y)));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: egui::pos2(x, ruler_y),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            });
+        }
+        h.run();
+        assert_eq!(h.state().generation, before);
+        assert_eq!(h.state().preparing_cycle, Some(2));
+        assert_eq!(h.state().requested, Some(draft));
+        let generation = h.state().generation;
+        h.state_mut()
+            .tx
+            .send(Reply::Ready(
+                generation,
+                draft,
+                Ok((renderer_for(SRC_B, 8000), SRC_B.into())),
+            ))
+            .unwrap();
+        h.step();
+        assert_eq!(h.state().preparing_cycle, None);
+        assert_eq!(h.state().submitted.len(), 1);
+        callback.fill(&mut [0f32; 128], 1);
+        let ctx = h.ctx.clone();
+        h.state_mut().poll(&ctx);
+        assert_eq!(h.state().audio.as_ref().unwrap().position(), 32128);
+        assert_eq!(h.state().last_played.as_deref(), Some(SRC_B));
+        assert!(h.state().running);
+        let live = h.state().live.as_ref().unwrap().1.clone();
+
+        h.event(egui::Event::PointerMoved(egui::pos2(428., ruler_y)));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: egui::pos2(428., ruler_y),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            });
+        }
+        h.run();
+        assert_eq!(h.state().generation, generation);
+        assert_eq!(h.state().preparing_cycle, None);
+        assert!(Arc::ptr_eq(&h.state().live.as_ref().unwrap().1, &live));
+        callback.fill(&mut [0f32; 128], 1);
+        assert_eq!(h.state().audio.as_ref().unwrap().position(), 16128);
     }
 }

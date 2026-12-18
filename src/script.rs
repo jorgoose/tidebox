@@ -147,6 +147,13 @@ enum Op {
     Struct(Pattern, Mini),
     Transform(Pattern, &'static str, i64),
 }
+struct SlowCycle {
+    node: Rc<Op>,
+    inner: i64,
+    visits: usize,
+    marker: bool,
+    events: Vec<Event>,
+}
 type Script<T> = Result<T, Box<EvalAltResult>>;
 impl Pattern {
     fn base(m: Mini) -> Self {
@@ -173,14 +180,20 @@ impl Pattern {
             length,
         })
     }
-    fn cycle(&self, c: i64, b: &mut Budget, sections: &mut Vec<i64>) -> Result<Vec<Event>> {
+    fn cycle(
+        &self,
+        c: i64,
+        b: &mut Budget,
+        sections: &mut Vec<i64>,
+        slow: &mut Option<SlowCycle>,
+    ) -> Result<Vec<Event>> {
         b.spend(1)?;
         match &*self.node {
             Op::Base(m) => m.events(c, b),
             Op::Stack(ps) => {
                 let mut out = vec![];
                 for p in ps {
-                    for e in p.cycle(c, b, sections)? {
+                    for e in p.cycle(c, b, sections, slow)? {
                         push(&mut out, e)?
                     }
                 }
@@ -195,7 +208,7 @@ impl Pattern {
                             sections.push(start)
                         }
                         let mut nested = vec![];
-                        let mut ev = p.cycle(offset, b, &mut nested)?;
+                        let mut ev = p.cycle(offset, b, &mut nested, slow)?;
                         ev.retain(|e| e.start < t(*n));
                         sections.extend(nested.into_iter().map(|i| i + start));
                         for e in &mut ev {
@@ -210,14 +223,14 @@ impl Pattern {
                 unreachable!()
             }
             Op::Scale(p, s) => {
-                let mut ev = p.cycle(c, b, sections)?;
+                let mut ev = p.cycle(c, b, sections, slow)?;
                 for e in &mut ev {
                     e.scale = Some(*s)
                 }
                 Ok(ev)
             }
             Op::Set(p, m) => {
-                let mut ev = p.cycle(c, b, sections)?;
+                let mut ev = p.cycle(c, b, sections, slow)?;
                 let mut phase = None;
                 let mut controls = vec![];
                 let mut out = 0;
@@ -240,7 +253,7 @@ impl Pattern {
             }
             Op::Struct(p, m) => {
                 let mut out = vec![];
-                let values = p.cycle(c, b, sections)?;
+                let values = p.cycle(c, b, sections, slow)?;
                 let mut rhythm = vec![];
                 let mut phase = None;
                 for e in values {
@@ -276,7 +289,7 @@ impl Pattern {
                             .ok_or("fast overflow")?;
                         for i in first..first + n {
                             let mut markers = vec![];
-                            for mut e in p.cycle(i, b, &mut markers)? {
+                            for mut e in p.cycle(i, b, &mut markers, slow)? {
                                 e.start = bound(e.start / t(*n))?;
                                 e.end = bound(e.end / t(*n))?;
                                 e.origin /= n;
@@ -288,21 +301,57 @@ impl Pattern {
                         }
                     }
                     "slow" => {
-                        let mut markers = vec![];
-                        for mut e in p.cycle(c / n, b, &mut markers)? {
-                            e.start = bound(e.start * t(*n))?;
-                            if e.start >= t(c) && e.start < t(c + 1) {
+                        let inner = c / n;
+                        let hit = slow.as_ref().is_some_and(|memo| {
+                            Rc::ptr_eq(&memo.node, &self.node) && memo.inner == inner
+                        });
+                        if hit {
+                            let memo = slow.as_ref().unwrap();
+                            b.spend(memo.visits)?;
+                            let lo = memo.events.partition_point(|e| e.start.to_integer() < c);
+                            let hi = memo.events.partition_point(|e| e.start.to_integer() <= c);
+                            for e in &memo.events[lo..hi] {
+                                let mut e = e.clone();
                                 e.end = bound(e.end * t(*n))?;
                                 e.origin *= n;
                                 push(&mut out, e)?
                             }
-                        }
-                        if c % n == 0 && !markers.is_empty() {
-                            sections.push(c)
+                            if c % n == 0 && memo.marker {
+                                sections.push(c)
+                            }
+                        } else {
+                            let before = b.0;
+                            let mut markers = vec![];
+                            let mut events = p.cycle(inner, b, &mut markers, slow)?;
+                            let visits = before - b.0;
+                            for e in &mut events {
+                                e.start = bound(e.start * t(*n))?;
+                            }
+                            events.sort_by_key(|e| e.start.to_integer());
+                            let marker = !markers.is_empty();
+                            *slow = Some(SlowCycle {
+                                node: self.node.clone(),
+                                inner,
+                                visits,
+                                marker,
+                                events,
+                            });
+                            let memo = slow.as_ref().unwrap();
+                            let lo = memo.events.partition_point(|e| e.start.to_integer() < c);
+                            let hi = memo.events.partition_point(|e| e.start.to_integer() <= c);
+                            for e in &memo.events[lo..hi] {
+                                let mut e = e.clone();
+                                e.end = bound(e.end * t(*n))?;
+                                e.origin *= n;
+                                push(&mut out, e)?
+                            }
+                            if c % n == 0 && marker {
+                                sections.push(c)
+                            }
                         }
                     }
                     "rev" => {
-                        out = p.cycle(c, b, sections)?;
+                        out = p.cycle(c, b, sections, slow)?;
                         for e in &mut out {
                             let c = e.start.to_integer();
                             let mirror = bound(t(2 * c + 1))?;
@@ -313,7 +362,7 @@ impl Pattern {
                         }
                     }
                     "ply" => {
-                        for e in p.cycle(c, b, sections)? {
+                        for e in p.cycle(c, b, sections, slow)? {
                             b.spend(*n as usize)?;
                             let d = bound(bound(e.end - e.start)? / t(*n))?;
                             let mut at = e.start;
@@ -536,9 +585,10 @@ pub fn compile(source: &str) -> Result<Score, Diagnostic> {
     for (name, p) in s.tracks.drain(..) {
         let mut events = vec![];
         let mut sections = vec![0];
+        let mut slow = None;
         for c in 0..cycles {
             for mut e in p
-                .cycle(c, &mut budget, &mut sections)
+                .cycle(c, &mut budget, &mut sections, &mut slow)
                 .map_err(|err| format!("{name}: {err}"))?
             {
                 if e.start >= t(cycles) {

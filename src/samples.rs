@@ -1,9 +1,9 @@
 use crate::Score;
 use hound::{SampleFormat, WavReader};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry as MapEntry},
     fs,
-    io::{Cursor, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -48,34 +48,70 @@ fn validate<R: std::io::Read>(r: &WavReader<R>) -> Load<()> {
     Ok(())
 }
 fn decode(bytes: &[u8]) -> Load<Sample> {
-    let mut r = WavReader::new(Cursor::new(bytes))?;
-    validate(&r)?;
-    let spec = r.spec();
-    let duration = r.duration() as usize;
-    let mut frames = Vec::with_capacity(duration);
-    let scale = 2f32.powi(1 - spec.bits_per_sample as i32);
-    let mut read = || -> Load<f32> {
-        let v = match spec.sample_format {
-            SampleFormat::Float => r.samples::<f32>().next().ok_or("truncated WAV")??,
-            SampleFormat::Int => r.samples::<i32>().next().ok_or("truncated WAV")?? as f32 * scale,
-        };
-        if !v.is_finite() || v.abs() > 1e20 {
-            return Err("invalid sample level".into());
-        }
-        Ok(v)
-    };
-    let count = bytes.len();
-    if count as u64 > LIMIT {
+    if bytes.len() as u64 > LIMIT {
         return Err("WAV too large".into());
     }
-    for _ in 0..duration {
-        let l = read()?;
-        let right = if spec.channels == 1 { l } else { read()? };
-        frames.push([l, right])
-    }
+    let reader = WavReader::new(bytes)?;
+    validate(&reader)?;
+    let spec = reader.spec();
+    let frames = match (spec.sample_format, spec.bits_per_sample) {
+        (SampleFormat::Int, 16) => {
+            packed_frames::<i16, 2>(bytes, reader, |v| f32::from(i16::from_le_bytes(v)) / 32768.)?
+        }
+        (SampleFormat::Float, _) => {
+            let frames = packed_frames::<f32, 4>(bytes, reader, f32::from_le_bytes)?;
+            if frames
+                .iter()
+                .flatten()
+                .any(|x| !x.is_finite() || x.abs() > 1e20)
+            {
+                return Err("invalid sample level".into());
+            }
+            frames
+        }
+        (SampleFormat::Int, bits) => {
+            // Let Hound handle the other PCM layouts, including 24-in-32.
+            let scale = 2f32.powi(1 - i32::from(bits));
+            let duration = reader.duration() as usize;
+            let mut values = reader.into_samples::<i32>();
+            let mut next =
+                || -> Load<f32> { Ok(values.next().ok_or("truncated WAV")?? as f32 * scale) };
+            let mut frames = Vec::with_capacity(duration);
+            for _ in 0..duration {
+                let left = next()?;
+                frames.push([left, if spec.channels == 1 { left } else { next()? }]);
+            }
+            frames
+        }
+    };
     Ok(Sample {
         rate: spec.sample_rate,
         frames,
+    })
+}
+
+// Hound validates the container width (not just the bit depth) on the first
+// read. Include that value again, stopping before any trailing RIFF chunks.
+fn packed_frames<T: hound::Sample, const N: usize>(
+    bytes: &[u8],
+    mut reader: WavReader<&[u8]>,
+    convert: impl Fn([u8; N]) -> f32,
+) -> Load<Vec<[f32; 2]>> {
+    let mono = reader.spec().channels == 1;
+    let len = reader.len() as usize * N;
+    reader.samples::<T>().next().ok_or("truncated WAV")??;
+    let start = bytes.len() - reader.into_inner().len() - N;
+    let data = bytes.get(start..start + len).ok_or("truncated WAV")?;
+    let samples = data.as_chunks::<N>().0;
+    Ok(if mono {
+        samples.iter().map(|&v| [convert(v); 2]).collect()
+    } else {
+        samples
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[l, r]| [convert(l), convert(r)])
+            .collect()
     })
 }
 fn checked(root: &Path, rel: &str) -> Load<PathBuf> {
@@ -95,7 +131,9 @@ fn checked(root: &Path, rel: &str) -> Load<PathBuf> {
     Ok(path)
 }
 fn wav(rel: &str) -> bool {
-    rel.to_ascii_lowercase().ends_with(".wav")
+    rel.as_bytes()
+        .last_chunk::<4>()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".wav"))
 }
 fn bytes(path: &Path, max: u64) -> Load<Vec<u8>> {
     let meta = path.metadata()?;
@@ -139,9 +177,9 @@ fn cache(path: &Path, data: &[u8]) -> Load<()> {
     file.persist_noclobber(path)?;
     Ok(())
 }
-fn local_bank(root: &Path, banks: &Banks, name: &str) -> Load<Option<Vec<String>>> {
-    if let Some(list) = banks.get(name) {
-        return Ok(Some(list.clone()));
+fn local_bank(root: &Path, banks: &mut Banks, name: &str) -> Load<Option<Vec<String>>> {
+    if let Some(list) = banks.remove(name) {
+        return Ok(Some(list));
     }
     let dir = checked(root, name)?;
     if !dir.exists() {
@@ -249,7 +287,7 @@ fn catalog_in(root: Option<&Path>, cache_dir: Option<&Path>) -> Result<Vec<Bank>
             }
             Ok((map, names))
         };
-        let (map, names) = match scan() {
+        let (mut map, names) = match scan() {
             Ok(result) => result,
             Err(e) => {
                 let problem = format!("{origin:?} {}: {e}", dir.display());
@@ -279,9 +317,9 @@ fn catalog_in(root: Option<&Path>, cache_dir: Option<&Path>) -> Result<Vec<Bank>
                 problem: None,
             };
             let list = if origin == Origin::Local {
-                local_bank(dir, &map, &name)
+                local_bank(dir, &mut map, &name)
             } else {
-                Ok(map.get(&name).cloned())
+                Ok(map.remove(&name))
             };
             match list {
                 Err(e) => bank.problem = Some(e.to_string()),
@@ -330,7 +368,7 @@ pub fn resolve_entry(
             return Ok(None);
         }
         let local = if let Some(dir) = root {
-            local_bank(dir, &read_manifest(dir)?, name)?
+            local_bank(dir, &mut read_manifest(dir)?, name)?
         } else {
             None
         };
@@ -362,12 +400,46 @@ fn load(
     download: bool,
 ) -> Result<Prepared, String> {
     let mut samples = vec![];
-    let mut ids = vec![];
-    let mut seen = HashMap::new();
+    let mut ids = Vec::with_capacity(score.tracks.len());
+    let mut local_ids = HashMap::new();
+    let mut cached_ids = HashMap::new();
     let mut banks = HashMap::new();
     let mut total = 0;
     let mut local = None;
     let mut remote = None;
+    let mut resolve_bank = |name: &str| -> Load<_> {
+        if let Some(dir) = root {
+            if local.is_none() {
+                local = Some(read_manifest(dir)?);
+            }
+            if let Some(list) = local_bank(dir, local.as_mut().unwrap(), name)? {
+                return Ok((dir, list, Origin::Local));
+            }
+        }
+        let dir = cache_dir.ok_or("no sample cache directory")?;
+        if dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink) {
+            return Err("unsafe cache directory".into());
+        }
+        if remote.is_none() {
+            let path = checked(dir, "strudel.json")?;
+            remote = Some(if path.exists() {
+                manifest(&bytes(&path, 2_000_000)?)?
+            } else if download {
+                let data = fetch("strudel.json", 2_000_000)?;
+                let map = manifest(&data)?;
+                cache(&path, &data)?;
+                map
+            } else {
+                return Err("select a sample root or fetch used Dirt samples".into());
+            });
+        }
+        let list = remote
+            .as_mut()
+            .unwrap()
+            .remove(name)
+            .ok_or("bank not found")?;
+        Ok((dir, list, Origin::Cache))
+    };
     for tr in &score.tracks {
         let mut row = Vec::with_capacity(tr.events.len());
         for e in &tr.events {
@@ -377,56 +449,27 @@ fn load(
                 continue;
             }
             let id = (|| -> Load<usize> {
-                if !banks.contains_key(name) {
-                    let mut files = None;
-                    if let Some(dir) = root {
-                        if local.is_none() {
-                            local = Some(read_manifest(dir)?);
-                        }
-                        if let Some(list) = local_bank(dir, local.as_ref().unwrap(), name)? {
-                            files = Some((dir, list, false))
-                        }
-                    }
-                    if files.is_none() {
-                        let dir = cache_dir.ok_or("no sample cache directory")?;
-                        if dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink) {
-                            return Err("unsafe cache directory".into());
-                        }
-                        if remote.is_none() {
-                            let path = checked(dir, "strudel.json")?;
-                            remote = Some(if path.exists() {
-                                manifest(&bytes(&path, 2_000_000)?)?
-                            } else if download {
-                                let data = fetch("strudel.json", 2_000_000)?;
-                                let map = manifest(&data)?;
-                                cache(&path, &data)?;
-                                map
-                            } else {
-                                return Err(
-                                    "select a sample root or fetch used Dirt samples".into()
-                                );
-                            })
-                        }
-                        let list = remote.as_ref().unwrap().get(name).ok_or("bank not found")?;
-                        files = Some((dir, list.clone(), download))
-                    }
-                    banks.insert(name, files.unwrap());
-                }
-                let (dir, list, allow) = &banks[name];
+                let (dir, list, origin) = match banks.entry(name) {
+                    MapEntry::Occupied(entry) => entry.into_mut(),
+                    MapEntry::Vacant(entry) => entry.insert(resolve_bank(name)?),
+                };
                 if list.is_empty() {
                     return Err("empty bank".into());
                 }
                 let rel = &list[e.index as usize % list.len()];
+                let loaded = match origin {
+                    Origin::Local => &mut local_ids,
+                    Origin::Cache => &mut cached_ids,
+                };
+                if let Some(&id) = loaded.get(rel) {
+                    return Ok(id);
+                }
                 if !wav(rel) {
                     return Err("not WAV".into());
                 }
-                let key = (*dir, rel.clone());
-                if let Some(&id) = seen.get(&key) {
-                    return Ok(id);
-                }
                 let path = checked(dir, rel)?;
                 let sample =
-                    if !path.exists() && *allow {
+                    if *origin == Origin::Cache && download && !path.exists() {
                         let data = fetch(rel, LIMIT)?;
                         let sample = decode(&data)?;
                         cache(&path, &data)?;
@@ -442,7 +485,7 @@ fn load(
                 }
                 let id = samples.len();
                 samples.push(sample);
-                seen.insert(key, id);
+                loaded.insert(rel.clone(), id);
                 Ok(id)
             })()
             .map_err(|err| format!("{} / {name}: {err}", tr.name))?;
@@ -460,6 +503,87 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn wav_bytes<T: hound::Sample>(
+        channels: u16,
+        bits: u16,
+        format: SampleFormat,
+        values: impl IntoIterator<Item = T>,
+    ) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: 48000,
+            bits_per_sample: bits,
+            sample_format: format,
+        };
+        let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+        for value in values {
+            writer.write_sample(value).unwrap();
+        }
+        writer.finalize().unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn sample_formats_preserve_levels_and_stop_at_the_data_boundary() {
+        for channels in [1, 2] {
+            for bits in [8, 16, 24, 32] {
+                let min = -(1i64 << (bits - 1));
+                let values = [min as i32, -1, 0, (-min - 1) as i32];
+                let mut data = wav_bytes(channels, bits, SampleFormat::Int, values);
+                assert!(decode(&data[..data.len() - 1]).is_err());
+                data.extend_from_slice(b"JUNK\x04\0\0\0more");
+                let actual = decode(&data).unwrap();
+                let [a, b, c, d] = values.map(|v| v as f32 / -min as f32);
+                let expected = if channels == 1 {
+                    vec![[a; 2], [b; 2], [c; 2], [d; 2]]
+                } else {
+                    vec![[a, b], [c, d]]
+                };
+                assert_eq!(actual.frames, expected);
+            }
+            let data = wav_bytes(channels, 32, SampleFormat::Float, [-0f32, -1.75, 2., 1e20]);
+            assert!(decode(&data[..data.len() - 1]).is_err());
+            let frames = decode(&data).unwrap().frames;
+            assert_eq!(frames[0][0].to_bits(), (-0f32).to_bits());
+            assert_eq!(frames.last().unwrap()[1], 1e20);
+            assert_eq!(frames[1][0], if channels == 1 { -1.75 } else { 2. });
+            for bad in [f32::NAN, f32::INFINITY, -f32::INFINITY, -1e21] {
+                let data = wav_bytes(channels, 32, SampleFormat::Float, [0., 0., 0., bad]);
+                assert_eq!(
+                    decode(&data).err().unwrap().to_string(),
+                    "invalid sample level"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bank_aliases_share_audio_only_within_the_same_root_and_preparation() {
+        let local = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        fs::write(
+            local.path().join("strudel.json"),
+            r#"{"one":["a.WAV"],"two":["a.WAV"]}"#,
+        )
+        .unwrap();
+        fs::write(cache.path().join("strudel.json"), r#"{"other":["a.WAV"]}"#).unwrap();
+        let file = |v: i16| wav_bytes(1, 16, SampleFormat::Int, [v]);
+        let path = local.path().join("a.WAV");
+        fs::write(&path, file(16384)).unwrap();
+        fs::write(cache.path().join("a.WAV"), file(-16384)).unwrap();
+        let score =
+            Arc::new(crate::compile(r#"length(1);track("A",s("one two other one:7"));"#).unwrap());
+        let prepare =
+            || load(score.clone(), Some(local.path()), Some(cache.path()), false).unwrap();
+        let p = prepare();
+        assert_eq!(p.ids[0], [Some(0), Some(0), Some(1), Some(0)]);
+        assert_eq!(p.samples[0].frames, [[0.5; 2]]);
+        assert_eq!(p.samples[1].frames, [[-0.5; 2]]);
+        fs::write(path, file(8192)).unwrap();
+        assert_eq!(prepare().samples[0].frames, [[0.25; 2]]);
+    }
+
     #[test]
     fn banks_and_validation() {
         let tmp = tempfile::tempdir().unwrap();

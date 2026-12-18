@@ -3,7 +3,7 @@ use egui::{Align2, FontId, Rect, Stroke, TextFormat, pos2, vec2};
 impl Studio {
     pub(super) fn revision_status(&self) -> &'static str {
         let newer = self.requested.is_some_and(|r| r != self.draft);
-        if self.preparing {
+        if self.preparing_cycle.is_some() {
             if newer {
                 "Preparing · newer edits"
             } else {

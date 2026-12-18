@@ -339,6 +339,18 @@ impl Hit {
         }
     }
 }
+// All hits at this frame enter before the first tick. Only the newest
+// POLYPHONY can survive; keep absolute indices for deterministic noise.
+fn onset_batch(hits: &[Hit], cursor: &mut usize) -> std::ops::Range<usize> {
+    let first = *cursor;
+    let frame = hits[first].frame;
+    *cursor += 1;
+    if hits.get(*cursor).is_some_and(|h| h.frame == frame) {
+        *cursor += hits[*cursor..].partition_point(|h| h.frame == frame);
+    }
+    first.max(cursor.saturating_sub(POLYPHONY))..*cursor
+}
+
 fn blep(p: f32, d: f32) -> f32 {
     if p < d {
         let x = p / d;
@@ -390,8 +402,15 @@ impl Voice {
         }
         let p = self.phases[0];
         let d = h.phase_step;
-        self.phases[0] = (p + d).fract();
-        let mut pair = match h.source {
+        let env = h.level(age);
+        let volume = h.volume;
+        if matches!(
+            h.source,
+            Source::Sine | Source::Triangle | Source::Saw | Source::Square
+        ) {
+            self.phases[0] = (p + d).fract();
+        }
+        let x = match h.source {
             Source::Clip {
                 index,
                 start,
@@ -407,51 +426,57 @@ impl Voice {
                 };
                 let a = samples[index].frames[i];
                 let b = samples[index].frames[j];
-                std::array::from_fn(|k| a[k] + (b[k] - a[k]) * offset.fract() as f32)
+                let fraction = offset.fract() as f32;
+                return Some(std::array::from_fn(|k| {
+                    let x = a[k] + (b[k] - a[k]) * fraction;
+                    self.shape(k, x, env) * volume[k]
+                }));
             }
             Source::Super => {
                 let mut x = 0.;
-                self.phases[0] = p;
                 for (i, phase) in self.phases.iter_mut().enumerate() {
                     let step = d * (1. + (i as f32 - 3.) * 0.003);
                     x += saw(*phase, step);
                     *phase = (*phase + step).fract()
                 }
-                [x / 7.; 2]
+                x / 7.
             }
             Source::Noise => {
                 self.noise ^= self.noise << 13;
                 self.noise ^= self.noise >> 17;
                 self.noise ^= self.noise << 5;
-                [self.noise as i32 as f32 / 2147483648.; 2]
+                self.noise as i32 as f32 / 2147483648.
             }
-            Source::Sine => [(p * TAU).sin(); 2],
-            Source::Triangle => [1. - 4. * (p - 0.5).abs(); 2],
-            Source::Saw => [saw(p, d); 2],
+            Source::Sine => (p * TAU).sin(),
+            Source::Triangle => 1. - 4. * (p - 0.5).abs(),
+            Source::Saw => saw(p, d),
             Source::Square => {
-                [(if p < 0.5 { 1. } else { -1. }) + blep(p, d) - blep((p + 0.5).fract(), d); 2]
+                (if p < 0.5 { 1. } else { -1. }) + blep(p, d) - blep((p + 0.5).fract(), d)
             }
         };
-        let env = h.level(age);
-        for (k, x) in pair.iter_mut().enumerate() {
-            *x *= env;
-            if h.hp > 0. {
-                self.high[k] += h.hp * (*x - self.high[k]);
-                *x -= self.high[k]
-            }
-            if h.lp > 0. {
-                self.low[k] += h.lp * (*x - self.low[k]);
-                *x = self.low[k]
-            }
-            if h.levels > 0. {
-                *x = (*x * h.levels).round() / h.levels
-            }
-            if h.drive > 0. {
-                *x = (*x * h.drive).tanh()
-            }
-            *x *= h.volume[k]
+        // Synths are mono until pan; both channels have identical filter history.
+        let mono = self.shape(0, x, env);
+        Some(volume.map(|gain| mono * gain))
+    }
+
+    fn shape(&mut self, k: usize, mut x: f32, env: f32) -> f32 {
+        let h = &self.hit;
+        x *= env;
+        if h.hp > 0. {
+            self.high[k] += h.hp * (x - self.high[k]);
+            x -= self.high[k]
         }
-        Some(pair)
+        if h.lp > 0. {
+            self.low[k] += h.lp * (x - self.low[k]);
+            x = self.low[k]
+        }
+        if h.levels > 0. {
+            x = (x * h.levels).round() / h.levels
+        }
+        if h.drive > 0. {
+            x = (x * h.drive).tanh()
+        }
+        x
     }
 }
 pub struct PreviewVoice {
@@ -519,7 +544,7 @@ impl Renderer {
             samples,
             ids,
         } = prepared;
-        let mut hits = vec![];
+        let mut hits = Vec::with_capacity(score.tracks.iter().map(|t| t.events.len()).sum());
         let lanes = score.tracks.len();
         for (i, tr) in score.tracks.iter().enumerate() {
             for (e, id) in tr.events.iter().zip(&ids[i]) {
@@ -544,17 +569,16 @@ impl Renderer {
         let mut cursor = 0;
         for &edge in beats[..beats.len() - 1].iter().step_by(4) {
             while let Some(h) = hits.get(cursor).filter(|h| h.frame < edge) {
-                if active.len() == POLYPHONY {
-                    active.retain(|&i| {
-                        let age = h.frame - hits[i].frame;
-                        age == 0 || hits[i].active_at(age - 1)
-                    });
-                    if active.len() == POLYPHONY {
-                        active.remove(0);
+                let batch = onset_batch(&hits, &mut cursor);
+                let room = POLYPHONY - batch.len();
+                if active.len() > room {
+                    // Onsets evict before the renderer expires voices at this frame.
+                    active.retain(|&i| hits[i].active_at(h.frame - 1 - hits[i].frame));
+                    if active.len() > room {
+                        active.drain(..active.len() - room);
                     }
                 }
-                active.push(cursor);
-                cursor += 1;
+                active.extend(batch);
             }
             active.retain(|&i| hits[i].active_at(edge - hits[i].frame));
             held.push(active.clone());
@@ -604,6 +628,36 @@ impl Renderer {
             fade: (rate / 200).max(1),
         }
     }
+    /// Only for a fresh offline renderer. Replay from the oldest possibly
+    /// audible onset, not a live seek (which approximates oscillator phase).
+    pub(crate) fn preroll_start(&mut self, start: u64, mix: &Mix) -> u64 {
+        if start == 0
+            || self.controls.score.tracks.iter().any(|track| {
+                mix.get(&track.name).is_some_and(|f| {
+                    !f.fx.enabled.is_empty() || !f.gain_curve.is_empty() || !f.pan_curve.is_empty()
+                })
+            })
+        {
+            return 0;
+        }
+
+        // Include the preceding sample: a voice expiring at `start` can still
+        // occupy a slot during admission. Older voices cannot steal newer ones.
+        let restart = self
+            .hits
+            .iter()
+            .take_while(|h| h.frame < start)
+            .find(|h| h.active_at(start - 1 - h.frame))
+            .map_or(start, |h| h.frame);
+        if restart != 0 {
+            self.position = restart;
+            self.cursor = self.hits.partition_point(|h| h.frame < restart);
+            self.beat = self.beats.partition_point(|&b| b <= restart) - 1;
+            self.cycle = self.beat / 4;
+        }
+        restart
+    }
+
     pub fn frames(&self) -> u64 {
         *self.beats.last().unwrap()
     }
@@ -674,12 +728,15 @@ impl Renderer {
     }
     pub(crate) fn render_bank(&mut self, bank: usize) -> Stereo {
         let frame = self.position;
-        while let Some(&hit) = self.hits.get(self.cursor).filter(|h| h.frame == frame) {
-            if self.voices.len() == POLYPHONY {
-                self.voices.remove(0);
+        if self.hits.get(self.cursor).is_some_and(|h| h.frame == frame) {
+            let batch = onset_batch(&self.hits, &mut self.cursor);
+            let room = POLYPHONY - batch.len();
+            if self.voices.len() > room {
+                self.voices.drain(..self.voices.len() - room);
             }
-            self.voices.push(Voice::new(hit, self.cursor));
-            self.cursor += 1;
+            for i in batch {
+                self.voices.push(Voice::new(self.hits[i], i));
+            }
         }
         self.parts.fill([0.; 2]);
         self.voices.retain_mut(|v| {
@@ -729,6 +786,137 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bursts_and_held_voices_match_scalar_stealing() {
+        // One cycle = 8000 frames. The first group includes a voice expiring
+        // exactly at admission; a zero-gate onset still gets to steal a slot.
+        for count in [1, 127, 128, 129, 4096] {
+            let mut score = crate::compile(
+                r#"setcpm(60);length(2);track("A",s("noise"));track("B",s("noise"));"#,
+            )
+            .unwrap();
+            let template = score.tracks[0].events[0].clone();
+            for track in &mut score.tracks {
+                track.events.clear();
+            }
+            let mut add = |lane: usize, start, end| {
+                score.tracks[lane].events.push(Event {
+                    start: Time::new(start, 8000),
+                    end: Time::new(end, 8000),
+                    attack: 0.,
+                    release: 0.,
+                    ..template.clone()
+                });
+            };
+            add(0, 0, 9000);
+            add(1, 0, 16);
+            add(1, 0, 9000);
+            for i in 0..count {
+                add(i % 2, 16, if i == 3 { 16 } else { 9000 });
+            }
+            add(0, 24, 9000);
+            add(1, 8003, 9000);
+            let mut r = Renderer::new(
+                crate::samples::prepare(score.into(), None, false).unwrap(),
+                8000,
+                &Mix::new(),
+                0.8,
+            );
+            let mut cursor = 0;
+            let mut voices: Vec<(usize, Voice)> = Vec::new();
+            for frame in (0..32).chain(8000..8008) {
+                if frame == 8000 {
+                    r.seek_cycle(1);
+                    voices.retain(|(_, v)| v.hit.active_at(frame - v.hit.frame));
+                    for (index, v) in &mut voices {
+                        *v = Voice::new(v.hit, *index);
+                        v.seek(frame - v.hit.frame);
+                    }
+                }
+                while let Some(&hit) = r.hits.get(cursor).filter(|h| h.frame == frame) {
+                    if voices.len() == POLYPHONY {
+                        voices.remove(0);
+                    }
+                    voices.push((cursor, Voice::new(hit, cursor)));
+                    cursor += 1;
+                }
+                let mut parts = [[0f32; 2]; 2];
+                voices.retain_mut(|(_, v)| {
+                    let Some([l, r]) = v.tick(frame, &[]) else {
+                        return false;
+                    };
+                    parts[v.hit.lane][0] += l;
+                    parts[v.hit.lane][1] += r;
+                    true
+                });
+                let gain = 0.8 * (frame as f32 / 40.).min(1.);
+                let mut master = [0f32; 2];
+                for part in &mut parts {
+                    for k in 0..2 {
+                        part[k] *= gain;
+                        master[k] += part[k];
+                    }
+                }
+                assert_eq!(
+                    r.render().map(f32::to_bits),
+                    master.map(f32::to_bits),
+                    "burst {count} at frame {frame}"
+                );
+                for (actual, expected) in r.parts.iter().zip(parts) {
+                    assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn synth_and_reversed_clip_match_stereo_signal_chain() {
+        let mut event = crate::compile(
+            r#"track("A",s("saw").legato(1).pan(0.3).attack(0).hpf(80).lpf(2000).crush(9).distort(2));"#,
+        ).unwrap().tracks.remove(0).events.remove(0);
+        event.release = 0.002;
+        event.speed = -0.5;
+        let samples = [Sample {
+            rate: 8000,
+            frames: (0..32)
+                .map(|i| [i as f32 / 32., (i as f32 * 0.4).sin()])
+                .collect(),
+        }];
+        for clip in [false, true] {
+            let h = Hit::new(&event, 0, 52, 0, 8000, clip.then_some((0, &samples[0])));
+            let mut voice = Voice::new(h, 0);
+            let mut low = [0.; 2];
+            let mut high = [0.; 2];
+            let mut phase = 0.;
+            let end = if clip { 64 } else { 68 };
+            for age in 0..end {
+                let mut pair = if clip {
+                    let i = 31 - age as usize / 2;
+                    let a = samples[0].frames[i];
+                    let b = samples[0].frames[i.saturating_sub(1)];
+                    std::array::from_fn(|k| a[k] + (b[k] - a[k]) * (age % 2) as f32 * 0.5)
+                } else {
+                    let x = saw(phase, h.phase_step);
+                    phase = (phase + h.phase_step).fract();
+                    [x; 2]
+                };
+                for (k, x) in pair.iter_mut().enumerate() {
+                    *x *= h.level(age);
+                    high[k] += h.hp * (*x - high[k]);
+                    *x -= high[k];
+                    low[k] += h.lp * (*x - low[k]);
+                    *x = (low[k] * h.levels).round() / h.levels;
+                    *x = (*x * h.drive).tanh() * h.volume[k];
+                }
+                assert_eq!(
+                    voice.tick(age, &samples).unwrap().map(f32::to_bits),
+                    pair.map(f32::to_bits)
+                );
+            }
+            assert_eq!(voice.tick(end, &samples), None);
+        }
+    }
+
     #[test]
     fn beat_automation_follows_seeks_loops_and_live_edits() {
         let score = Arc::new(
