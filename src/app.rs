@@ -82,7 +82,7 @@ struct ExportPreview {
 }
 enum Reply {
     Ready(u64, u64, Result<(Box<Renderer>, String), Diagnostic>),
-    Checked(u64, Result<(), Diagnostic>),
+    Checked(u64, String, Result<Arc<Score>, Diagnostic>),
     Browser(browser::ResultMsg),
     Preview(u64, Result<ExportPreview, Diagnostic>),
     Progress(u32),
@@ -141,6 +141,9 @@ pub struct Studio {
     diagnostic: Option<Diagnostic>,
     check_due: Option<Instant>,
     checking: bool,
+    // Compiling is a pure function of the text, so Play can reuse the result
+    // of the background check or of opening the document.
+    compiled: Option<(String, Arc<Score>)>,
     explicit: Option<u64>,
     message: String,
     help: bool,
@@ -249,6 +252,7 @@ impl Studio {
         let mut app = Self {
             workspace: Workspace::Split,
             hint: None,
+            compiled: Some((doc.source.clone(), score.clone())),
             doc,
             editor_state: EditorState::default(),
             selected_track: None,
@@ -583,7 +587,8 @@ impl Studio {
             ctx.clone(),
         );
         std::thread::spawn(move || {
-            let _ = tx.send(Reply::Checked(rev, compile(&source).map(drop)));
+            let result = compile(&source).map(Arc::new);
+            let _ = tx.send(Reply::Checked(rev, source, result));
             ctx.request_repaint();
         });
     }
@@ -602,12 +607,17 @@ impl Studio {
         let rev = self.draft;
         let name = self.name().to_owned();
         let selection = self.selection.clone();
+        let compiled = self
+            .compiled
+            .as_ref()
+            .filter(|(text, _)| *text == source)
+            .map(|(_, score)| score.clone());
         self.message.clear();
         if matches!(job, Job::Preview) {
             self.preview_pending = true;
         }
         std::thread::spawn(move || {
-            let score = compile(&source).map(Arc::new);
+            let score = compiled.map_or_else(|| compile(&source).map(Arc::new), Ok);
             let reply = match job {
                 Job::Play(rate) => Reply::Ready(
                     g,
@@ -653,10 +663,20 @@ impl Studio {
         }
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
-                Reply::Checked(rev, result) => {
+                Reply::Checked(rev, source, result) => {
                     self.checking = false;
-                    if rev == self.draft && self.explicit != Some(rev) {
-                        self.diagnostic = result.err();
+                    match result {
+                        Ok(score) => {
+                            if rev == self.draft && self.explicit != Some(rev) {
+                                self.diagnostic = None;
+                            }
+                            self.compiled = Some((source, score));
+                        }
+                        Err(e) => {
+                            if rev == self.draft && self.explicit != Some(rev) {
+                                self.diagnostic = Some(e);
+                            }
+                        }
                     }
                 }
                 Reply::Ready(g, rev, res) if g == self.generation => {
@@ -845,16 +865,23 @@ impl Studio {
         self.clear_loop();
         self.diagnostic = None;
         self.check_due = None;
-        self.score = Arc::new(compile(&self.doc.source).unwrap_or_else(|e| {
-            if !self.doc.source.is_empty() {
-                self.diagnostic = Some(e)
+        self.score = match compile(&self.doc.source) {
+            Ok(score) => {
+                let score = Arc::new(score);
+                self.compiled = Some((self.doc.source.clone(), score.clone()));
+                score
             }
-            Score {
-                cycles: 4,
-                bpm: 120.,
-                tracks: vec![],
+            Err(e) => {
+                if !self.doc.source.is_empty() {
+                    self.diagnostic = Some(e)
+                }
+                Arc::new(Score {
+                    cycles: 4,
+                    bpm: 120.,
+                    tracks: vec![],
+                })
             }
-        }));
+        };
         self.score_installed();
     }
     fn recording(&self) -> RecordingState {
@@ -1506,15 +1533,58 @@ mod tests {
         app.doc.source.push('!');
         app.source_changed();
         app.tx
-            .send(Reply::Checked(app.draft - 1, Err("stale".into())))
+            .send(Reply::Checked(
+                app.draft - 1,
+                app.doc.source.clone(),
+                Err("stale".into()),
+            ))
             .unwrap();
         app.poll(&egui::Context::default());
         assert!(app.diagnostic.is_none());
         app.explicit = Some(app.draft);
         app.diagnostic = Some("sample unavailable".into());
-        app.tx.send(Reply::Checked(app.draft, Ok(()))).unwrap();
+        app.tx
+            .send(Reply::Checked(
+                app.draft,
+                app.doc.source.clone(),
+                Ok(app.score.clone()),
+            ))
+            .unwrap();
         app.poll(&egui::Context::default());
         assert_eq!(app.diagnostic.unwrap().message, "sample unavailable");
+    }
+    #[test]
+    fn play_reuses_only_the_score_compiled_from_the_same_text() {
+        let ctx = egui::Context::default();
+        let mut app = Studio::new(&ctx);
+        let _callback = offline_audio(&mut app, 8000);
+        let prepare = |app: &mut Studio| {
+            app.play_from(&ctx, 0);
+            match app.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Reply::Ready(_, _, Ok((r, _))) => r.controls.score.clone(),
+                _ => panic!("expected a prepared renderer"),
+            }
+        };
+        let opened = app.score.clone();
+        assert!(Arc::ptr_eq(&prepare(&mut app), &opened));
+
+        app.doc.source = SRC_B.into();
+        app.source_changed();
+        app.check_due = Some(Instant::now());
+        app.check_source(&ctx);
+        let checked = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        app.tx.send(checked).unwrap();
+        app.poll(&ctx);
+        let checked = app.compiled.as_ref().unwrap().1.clone();
+        assert_eq!(checked.tracks[0].name, "Bravo");
+        assert!(Arc::ptr_eq(&prepare(&mut app), &checked));
+
+        // An edit after the check must compile the new text.
+        app.doc.source = SRC_C.into();
+        app.source_changed();
+        let edited = prepare(&mut app);
+        assert!(!Arc::ptr_eq(&edited, &checked));
+        assert_eq!(edited.tracks[0].name, "Charlie");
     }
     #[test]
     fn diagnostic_click_selects_without_replacing_score() {
@@ -1921,42 +1991,61 @@ mod tests {
     fn perf_workspace() {
         use std::time::{Duration, Instant};
 
-        let ctx = egui::Context::default();
+        // Time what eframe does on the CPU each frame: the UI pass plus
+        // tessellation, without GPU upload or paint. The kittest harness is
+        // not used here: it always enables AccessKit, which only runs in the
+        // app while assistive technology is connected, and skips tessellation.
         let prism = include_str!("../examples/prism.rhai");
         let long = format!("{prism}\n{}", "// line 0123456789\n".repeat(500));
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960., 640.),
+            )),
+            ..Default::default()
+        };
         for (name, source) in [
             ("prism", prism),
             ("long", long.as_str()),
             ("dense", r#"length(64);track("Dense",note("a4*128"));"#),
         ] {
-            let mut app = Studio::new(&ctx);
-            app.load_document(Project::new(source), None);
-            app.workspace = Workspace::Split;
-            app.performance.visible = true;
-            app.running = true;
-            let mut h = Harness::builder()
-                .with_size(egui::vec2(960., 640.))
-                .with_context_setup(theme::install)
-                .build_ui_state(|ui, app: &mut Studio| app.draw(ui), app);
-            h.run();
-            let mut count = 0;
-            let mut times = [0.; 5];
-            for batch in &mut times {
-                let start = Instant::now();
-                let mut n = 0;
-                while start.elapsed() < Duration::from_millis(5) {
-                    h.step();
-                    n += 1;
+            for (mode, accesskit) in [("app", false), ("accesskit", true)] {
+                let ctx = egui::Context::default();
+                if accesskit {
+                    ctx.enable_accesskit();
                 }
-                *batch = start.elapsed().as_secs_f64() * 1e6 / n as f64;
-                count += n;
+                let mut app = Studio::new(&ctx);
+                app.load_document(Project::new(source), None);
+                app.workspace = Workspace::Split;
+                app.performance.visible = true;
+                app.running = true;
+                let mut frame = || {
+                    let output = ctx.run_ui(input(), |ui| app.draw(ui));
+                    std::hint::black_box(ctx.tessellate(output.shapes, output.pixels_per_point));
+                };
+                for _ in 0..20 {
+                    frame();
+                }
+                let mut count = 0;
+                let mut times = [0.; 5];
+                for batch in &mut times {
+                    let start = Instant::now();
+                    let mut n = 0;
+                    while start.elapsed() < Duration::from_millis(5) {
+                        frame();
+                        n += 1;
+                    }
+                    *batch = start.elapsed().as_secs_f64() * 1e6 / n as f64;
+                    count += n;
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "workspace-{name}-{mode} CPU us/frame median={:.3} min={:.3} max={:.3} n={count} batches=5",
+                    times[2], times[0], times[4]
+                );
             }
-            times.sort_by(f64::total_cmp);
-            println!(
-                "workspace-{name} CPU us/frame median={:.3} min={:.3} max={:.3} n={count} batches=5",
-                times[2], times[0], times[4]
-            );
         }
+        let ctx = egui::Context::default();
         let mut app = Studio::new(&ctx);
         let _callback = offline_audio(&mut app, 8000);
         let before = app.generation;
